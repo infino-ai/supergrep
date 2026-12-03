@@ -2184,7 +2184,11 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
   // The query embedder is the model the database's vectors were made with,
   // loaded on the first search or statement that embeds a query.
   let localEmbedder: Embedder | undefined = serveOptions.localEmbedder;
-  const local = localPath ? new LocalDatabase(localPath, () => (localEmbedder ??= createLocalDatabaseEmbedder())) : null;
+  // The same model embeds a query for a hosted table's column a writer
+  // filled on its own machine with it (table-shape.ts,
+  // LOCAL_EMBEDDING_COLUMN), which the platform has no model for.
+  const queryEmbedder = (): Embedder => (localEmbedder ??= createLocalDatabaseEmbedder());
+  const local = localPath ? new LocalDatabase(localPath, queryEmbedder) : null;
   // The table a call reads when it names none, which every TABLE below
   // reads: CX_TABLE's (config.ts) - but over a local database with CX_TABLE
   // unset, the default `chunks` names nothing there, so the table its own
@@ -3088,7 +3092,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
       const hostedDb = ctx.hosted;
       return {
         shape: mode.shape,
-        source: { index: "platform", db: hostedDb, search: (shape, query, k, question) => searchRows(hostedDb, shape, query, k, question) },
+        source: { index: "platform", db: hostedDb, search: (shape, query, k, question) => searchRows(hostedDb, shape, query, k, question, queryEmbedder) },
       };
     }
     return {
@@ -3235,7 +3239,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
           : {}),
         ...(asked ? { rerank: { question: asked } } : {}),
       };
-      const checked = await runSqlRows(db, query, embeds, checks);
+      const checked = await runSqlRows(db, query, embeds, checks, queryEmbedder);
       const own = opts.over ? callTelemetry(db.lastCall()) : hostedTelemetry(ctx);
       const fromPlatform = checked.rows;
       const reranked = checked.rerank !== undefined && checked.rerank.skipped === undefined;
@@ -3704,7 +3708,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
             }
             try {
               const t0 = performance.now();
-              const result = await searchRows(client, shape, query, k, question);
+              const result = await searchRows(client, shape, query, k, question, queryEmbedder);
               let usage: string | undefined;
               if (receiptOn) {
                 const entry = withPlatform(rowSearchEntry(result), { hosted: client });

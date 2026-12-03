@@ -1035,7 +1035,12 @@ export class HostedDb {
    * answering loop. Before it, the only remote retrieval surface was the
    * platform's loop itself - so "hosted index, local brain" was not
    * expressible, and the choice was the whole platform or none of it. A reviewer asked for exactly that middle configuration and it
-   * could not be measured. */
+   * could not be measured.
+   *
+   * With `vector`, the query already embedded on this machine, that is sent
+   * instead (`vector_query`): for a column a writer filled with its own model
+   * (table-shape.ts, LOCAL_EMBEDDING_COLUMN), which the platform has no model
+   * for and refuses a text query on. */
   async hybridSearch(
     table: string,
     textField: string,
@@ -1044,6 +1049,7 @@ export class HostedDb {
     k: number,
     projection: string[],
     rerank?: ReadChecks["rerank"],
+    vector?: number[],
   ): Promise<RowRecord[]> {
     return this.withRerank({ rerank }, (asked) =>
       this.postJson(
@@ -1056,7 +1062,7 @@ export class HostedDb {
           // own loop searches the same way.
           mode: "Or",
           vector_field: vectorField,
-          vector_text: query,
+          ...(vector ? { vector_query: vector } : { vector_text: query }),
           k,
           projection,
           ...readChecks(asked),

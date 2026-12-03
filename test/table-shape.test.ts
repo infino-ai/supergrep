@@ -12,6 +12,8 @@ import { TABLE } from "../src/core/config.js";
 import { HostedDb, HostedError, type RowRecord } from "../src/core/hosted.js";
 import {
   ENGINE_ID_COLUMN,
+  LOCAL_EMBEDDING_COLUMN,
+  LOCAL_EMBEDDING_DIM,
   SNIPPET_CHARS,
   chunkingFrom,
   isVectorField,
@@ -31,7 +33,21 @@ import {
   wholeAllowances,
   type SchemaField,
 } from "../src/core/table-shape.js";
-import { embedsAQuery, findRows, findRowsSql, foldEmbeds, normalizeQueryPlaceholders, overPool, overPoolNote, RERANK_POOL_ROWS, searchHosted, searchRows } from "../src/core/searcher.js";
+import {
+  embedLocalQueries,
+  embedsAQuery,
+  findRows,
+  findRowsSql,
+  foldEmbeds,
+  normalizeQueryPlaceholders,
+  overPool,
+  overPoolNote,
+  RERANK_POOL_ROWS,
+  runSqlRows,
+  searchHosted,
+  searchRows,
+} from "../src/core/searcher.js";
+import type { Embedder } from "../src/core/embedder.js";
 import { topKAggregateRefusal } from "../src/core/topk-aggregate.js";
 import { rowFindEntry, rowSearchEntry, formatReceipt } from "../src/core/usage.js";
 import {
@@ -1761,5 +1777,140 @@ describe("cardNamesKinds", () => {
     expect(cardNamesKinds({ schema: [{ name: "path" }, { name: "text" }] })).toBe(false);
     expect(cardNamesKinds({ kind_column: "" })).toBe(false);
     expect(cardNamesKinds(undefined)).toBe(false);
+  });
+});
+
+describe("a column filled on its writer's machine (local_embedding)", () => {
+  /** The hermes-infino plugin's `memory` on an account the platform embeds
+   * nothing for: a plain vector column the plugin fills with
+   * all-MiniLM-L6-v2 before a row goes up. */
+  const MEMORY_SCHEMA: SchemaField[] = [
+    { name: "row_id", type: "utf8" },
+    { name: "content", type: "large_utf8" },
+    { name: "scope", type: "utf8" },
+    { name: LOCAL_EMBEDDING_COLUMN, type: "vector", dim: LOCAL_EMBEDDING_DIM, nullable: false },
+  ];
+  const MEMORY = tableShapeFrom("memory", MEMORY_SCHEMA);
+
+  /** A query embedder at the column's width, each text's vector its own;
+   * every batch it was asked for recorded. */
+  const embedderAt = (dim: number) => {
+    const asked: string[][] = [];
+    const embedder: Embedder = {
+      embed: async (texts) => {
+        asked.push(texts);
+        return texts.map((t) => Array.from({ length: dim }, (_, i) => (i === 0 ? t.length : 0)));
+      },
+      dim: async () => dim,
+      provider: "fake",
+      model: `fake-${dim}d`,
+    };
+    return { embedder, asked };
+  };
+  const vectorOf = (text: string) => Array.from({ length: LOCAL_EMBEDDING_DIM }, (_, i) => (i === 0 ? text.length : 0));
+
+  it("is the table's vector column, searched with a query embedded here", () => {
+    expect(MEMORY.vectorColumn).toBe(LOCAL_EMBEDDING_COLUMN);
+    expect(MEMORY.vectorEmbeddedHere).toBe(true);
+    expect(vectorCandidate(MEMORY_SCHEMA, null, null)).toEqual({ name: LOCAL_EMBEDDING_COLUMN, source: [], embeddedHere: true });
+  });
+
+  it("is not taken for the local model's when its width is another's", () => {
+    const other = tableShapeFrom("memory", [
+      { name: "content", type: "large_utf8" },
+      { name: LOCAL_EMBEDDING_COLUMN, type: "vector", dim: 768 },
+    ]);
+    expect(other.vectorEmbeddedHere).toBeUndefined();
+  });
+
+  it("is never offered to the platform's check, which has no model for it", async () => {
+    const hosted = {
+      schema: async () => MEMORY_SCHEMA as unknown as RowRecord,
+      tableCard: async () => {
+        throw new HostedError("card", 404, "no card yet");
+      },
+      vectorSearchText: async (): Promise<RowRecord[]> => {
+        throw new Error("the platform was asked to embed a query for a column it has no model for");
+      },
+    };
+    const shape = await resolveTableShape(hosted, "memory", undefined, () => {});
+    expect(shape.vectorColumn).toBe(LOCAL_EMBEDDING_COLUMN);
+    expect(shape.vectorEmbeddedHere).toBe(true);
+  });
+
+  it("search sends the question embedded here as the query vector", async () => {
+    const calls: unknown[][] = [];
+    const hosted = {
+      hybridSearch: async (...args: unknown[]) => {
+        calls.push(args);
+        return [{ row_id: "m1", content: "deploys freeze on Fridays", score: 1 }];
+      },
+      bm25Search: async () => {
+        throw new Error("not the keyword route: the query was embedded here");
+      },
+    };
+    const { embedder, asked } = embedderAt(LOCAL_EMBEDDING_DIM);
+    const result = await searchRows(hosted, MEMORY, "when do deploys freeze", 5, undefined, () => embedder);
+    expect(asked).toEqual([["when do deploys freeze"]]);
+    expect(calls).toEqual([
+      ["memory", "content", LOCAL_EMBEDDING_COLUMN, "when do deploys freeze", 5, MEMORY.projection, undefined, vectorOf("when do deploys freeze")],
+    ]);
+    expect(result.ranking).toBe("hybrid");
+  });
+
+  it("search is keyword alone when the query embedder cannot load or gives another width", async () => {
+    const keyword = async (embedder: () => Embedder | null) => {
+      const calls: unknown[][] = [];
+      const hosted = {
+        hybridSearch: async () => {
+          throw new Error("a text query on a column the platform has no model for is refused");
+        },
+        bm25Search: async (...args: unknown[]) => {
+          calls.push(args);
+          return [];
+        },
+      };
+      const result = await searchRows(hosted, MEMORY, "q", 5, undefined, embedder);
+      expect(calls).toEqual([["memory", "content", "q", 5, MEMORY.projection]]);
+      expect(result.ranking).toBe("keyword");
+    };
+    await keyword(() => {
+      throw new Error("offline: the model could not download");
+    });
+    await keyword(() => null);
+    await keyword(() => embedderAt(16).embedder);
+  });
+
+  it("sql embeds here each query placeholder over the column, bare or quoted, and leaves the platform's own", async () => {
+    const { embedder, asked } = embedderAt(LOCAL_EMBEDDING_DIM);
+    const literal = (text: string) => `'${vectorOf(text).join(",")}'`;
+    const sql =
+      `SELECT * FROM vector_search('memory', '${LOCAL_EMBEDDING_COLUMN}', {{q:"deploy freeze"}}, 5) ` +
+      `UNION ALL SELECT * FROM hybrid_search('memory', 'content', 'x', '${LOCAL_EMBEDDING_COLUMN}', '{{q:"it''s on"}}', 5) ` +
+      `UNION ALL SELECT * FROM vector_search('docs', 'embedding', {{q:"platform's"}}, 5)`;
+    expect(await embedLocalQueries(sql, () => embedder)).toBe(
+      `SELECT * FROM vector_search('memory', '${LOCAL_EMBEDDING_COLUMN}', ${literal("deploy freeze")}, 5) ` +
+        `UNION ALL SELECT * FROM hybrid_search('memory', 'content', 'x', '${LOCAL_EMBEDDING_COLUMN}', ${literal("it's on")}, 5) ` +
+        `UNION ALL SELECT * FROM vector_search('docs', 'embedding', {{q:"platform's"}}, 5)`,
+    );
+    expect(asked).toEqual([["deploy freeze", "it's on"]]);
+    const untouched = `SELECT * FROM vector_search('docs', 'embedding', {{q:"x"}}, 5)`;
+    expect(await embedLocalQueries(untouched, () => embedder)).toBe(untouched);
+  });
+
+  it("sql over the column sends the platform the statement with its query embedded here", async () => {
+    const sent: string[] = [];
+    const hosted = {
+      querySqlChecked: async (sql: string) => {
+        sent.push(sql);
+        return { rows: [] } as unknown as Awaited<ReturnType<HostedDb["querySqlChecked"]>>;
+      },
+    };
+    const { embedder } = embedderAt(LOCAL_EMBEDDING_DIM);
+    await runSqlRows(hosted, `SELECT row_id FROM vector_search('memory', '${LOCAL_EMBEDDING_COLUMN}', {{q}}, 3)`, { q: "freeze" }, {}, () => embedder);
+    expect(sent).toEqual([`SELECT row_id FROM vector_search('memory', '${LOCAL_EMBEDDING_COLUMN}', '${vectorOf("freeze").join(",")}', 3)`]);
+    await expect(
+      embedLocalQueries(`SELECT * FROM vector_search('memory', '${LOCAL_EMBEDDING_COLUMN}', {{q:"x"}}, 3)`, () => embedderAt(16).embedder),
+    ).rejects.toThrow(/gives 16 values where local_embedding holds 384/);
   });
 });

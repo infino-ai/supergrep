@@ -200,6 +200,10 @@ export interface TableShape {
   /** What the embedding column embeds - the schema's `source`, or the load
    * record's - empty without one. */
   vectorSource: string[];
+  /** Set when `vectorColumn` is LOCAL_EMBEDDING_COLUMN: the platform has no
+   * model for it, so a query is embedded on this machine and sent as a
+   * vector (`searchRows`), never as text. */
+  vectorEmbeddedHere?: boolean;
   /** The columns carrying a full-text index: the card's `fts` roles when a
    * card names any, else the LargeUtf8 columns - hydrate casts exactly the
    * indexed and embedded text columns to LargeUtf8 and leaves the rest Utf8,
@@ -352,10 +356,25 @@ function renderType(field: SchemaField): string {
   return field.type;
 }
 
-/** The column a query can be sent against as text, and what it embeds. */
+/** The column a writer fills with all-MiniLM-L6-v2 at full precision on its
+ * own machine, where the platform embeds nothing for the account (the
+ * hermes-infino plugin's `local_embedding`, tables.py there). The schema
+ * shows it as a plain vector, as it shows any client-filled one, so the name
+ * is what says which model filled it: the platform has no model for it and
+ * refuses a query sent as text, and a query embedded here with that model
+ * (embedder.ts, LOCAL_DATABASE_MODEL) ranks against it. */
+export const LOCAL_EMBEDDING_COLUMN = "local_embedding";
+/** That model's width: a column of the name and another width is some other
+ * writer's, and is not searched with a query embedded here. */
+export const LOCAL_EMBEDDING_DIM = 384;
+
+/** The column a query can be sent against, and what it embeds: as text, for
+ * the platform to embed, or, `embeddedHere`, as a vector embedded on this
+ * machine (LOCAL_EMBEDDING_COLUMN). */
 export interface QueryableVector {
   name: string;
   source: string[];
+  embeddedHere?: boolean;
 }
 
 /** The card's columns that carry a name, the index role it gives each, and
@@ -404,6 +423,11 @@ export function vectorCandidate(
   if (embedding) return { name: embedding.name, source: embedding.source ?? [] };
   const vectors = fields.filter(isVectorField);
   if (vectors.length === 0) return null;
+  // Filled on the writer's machine with the model this client embeds a query
+  // with: searched with the query embedded here, whatever a card or a load
+  // record says, since neither knows the model.
+  const here = vectors.find((f) => f.name === LOCAL_EMBEDDING_COLUMN && f.dim === LOCAL_EMBEDDING_DIM);
+  if (here) return { name: here.name, source: [], embeddedHere: true };
   const embedded = loadEmbeddingFrom(load, fields);
   let field = embedded ? vectors.find((f) => f.name === embedded.column) : undefined;
   const refuse = (name: string, why: string): null => {
@@ -579,6 +603,7 @@ export function tableShapeFrom(
     columns: fields.map((f) => ({ name: f.name, type: renderType(f) })),
     vectorColumn,
     vectorSource,
+    ...(vector?.embeddedHere && vectorColumn ? { vectorEmbeddedHere: true } : {}),
     textColumns,
     textColumnsInferred,
     primaryText,
@@ -802,7 +827,13 @@ export async function resolveTableShape(
   }
   const { onNote } = options;
   const candidate = vectorCandidate(fields as SchemaField[], card, load, onNote);
-  const checked = options.checkVector === false || !candidate || (await platformEmbedsQueriesFor(options.checkWith ?? hosted, table, candidate, onNote));
+  // A column embedded here is not asked about: the platform has no model
+  // for it, and refuses the check by design.
+  const checked =
+    options.checkVector === false ||
+    !candidate ||
+    candidate.embeddedHere === true ||
+    (await platformEmbedsQueriesFor(options.checkWith ?? hosted, table, candidate, onNote));
   const vector = candidate && checked ? candidate : null;
   const shape = tableShapeFrom(table, fields as SchemaField[], card, load, { onNote, vector });
   return pages ? { ...shape, pages } : shape;

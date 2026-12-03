@@ -33,7 +33,16 @@ import type { Embedder } from "./embedder.js";
 import type { Manifest } from "./manifest.js";
 import type { CheckedRows, HostedCallInfo, HostedDb, ReadChecks, RowRecord } from "./hosted.js";
 import { analyzerOf, analyzerTokens, hasIndexableToken, PLATFORM_DEFAULT_ANALYZER, type Analyzer } from "./analyzer.js";
-import { ENGINE_ID_COLUMN, rowHit, sqlIdentifier, sqlLiteral, type TableDocument, type TableShape } from "./table-shape.js";
+import {
+  ENGINE_ID_COLUMN,
+  LOCAL_EMBEDDING_COLUMN,
+  LOCAL_EMBEDDING_DIM,
+  rowHit,
+  sqlIdentifier,
+  sqlLiteral,
+  type TableDocument,
+  type TableShape,
+} from "./table-shape.js";
 import { jsonify } from "./json.js";
 
 // The analyzer mirror is re-exported from the door that uses it: `find`
@@ -1220,6 +1229,10 @@ interface StatementReading {
   nearSpellings: NearSpelling[];
   /** How many of the platform's own `{{q:"..."}}` stand as such an argument. */
   placeholders: number;
+  /** Each `{{q:"..."}}` standing as such an argument, bare or as a whole
+   * string literal: where it is written, its text, and the string argument
+   * of its call just before it - the vector column it searches. */
+  queryVectors: QueryVector[];
   /** The comments, each as the offsets of its first and last character; a
    * block comment that never closes is not among them. */
   comments: Array<[number, number]>;
@@ -1234,6 +1247,14 @@ interface StatementReading {
    * semicolons with nothing between them are not one: the engine's parser
    * skips the empty statements between them. */
   more: boolean;
+}
+
+/** One query placeholder of a vector search call (StatementReading). */
+interface QueryVector {
+  at: number;
+  length: number;
+  text: string;
+  column: string | undefined;
 }
 
 /** `sql` read in one pass outside strings (escape and dollar-quoted ones
@@ -1253,6 +1274,10 @@ function readStatement(sql: string): StatementReading {
   // The parenthesis depth of the arguments of each vector search call still
   // open, and how deep inside struct braces the pass is.
   const calls: number[] = [];
+  // Each open call's string arguments so far, its last the column a query
+  // placeholder after it searches.
+  const callStrings: string[][] = [];
+  const queryVectors: QueryVector[] = [];
   let depth = 0;
   let structs = 0;
   // The last word read, kept across whitespace and comments: the function a
@@ -1312,11 +1337,29 @@ function readStatement(sql: string): StatementReading {
     if (c !== "(") leading = false;
     const inArgument = calls.at(-1) === depth && structs === 0;
     if (sql.startsWith(HOSTED_PLACEHOLDER_OPEN, i)) {
-      if (inArgument) placeholders += 1;
       const close = sql.indexOf(HOSTED_PLACEHOLDER_CLOSE, i + HOSTED_PLACEHOLDER_OPEN.length);
+      if (inArgument) {
+        placeholders += 1;
+        if (close >= 0) {
+          const length = close + HOSTED_PLACEHOLDER_CLOSE.length - i;
+          queryVectors.push({ at: i, length, text: sql.slice(i + HOSTED_PLACEHOLDER_OPEN.length, close), column: callStrings.at(-1)?.at(-1) });
+        }
+      }
       i = close < 0 ? sql.length - 1 : close + HOSTED_PLACEHOLDER_CLOSE.length - 1;
     } else if (c === "'" || c === '"' || c === "`") {
-      i = quotedEnd(sql, i, false);
+      const end = quotedEnd(sql, i, false);
+      if (c === "'" && inArgument && end > i && sql[end] === "'") {
+        // A string argument of a vector search call: a column's name, or the
+        // platform's placeholder written as a whole literal.
+        const literal = sql.slice(i + 1, end).replace(/''/g, "'");
+        if (literal.startsWith(HOSTED_PLACEHOLDER_OPEN) && literal.endsWith(HOSTED_PLACEHOLDER_CLOSE)) {
+          const text = literal.slice(HOSTED_PLACEHOLDER_OPEN.length, -HOSTED_PLACEHOLDER_CLOSE.length);
+          queryVectors.push({ at: i, length: end + 1 - i, text, column: callStrings.at(-1)?.at(-1) });
+        } else {
+          callStrings.at(-1)?.push(literal);
+        }
+      }
+      i = end;
     } else if (c === "$") {
       DOLLAR_QUOTE_TAG.lastIndex = i;
       const tag = DOLLAR_QUOTE_TAG.exec(sql)?.[0];
@@ -1326,9 +1369,15 @@ function readStatement(sql: string): StatementReading {
       }
     } else if (c === "(") {
       depth += 1;
-      if (VECTOR_SEARCH_FUNCTIONS.has(word.toLowerCase())) calls.push(depth);
+      if (VECTOR_SEARCH_FUNCTIONS.has(word.toLowerCase())) {
+        calls.push(depth);
+        callStrings.push([]);
+      }
     } else if (c === ")") {
-      if (calls.at(-1) === depth) calls.pop();
+      if (calls.at(-1) === depth) {
+        calls.pop();
+        callStrings.pop();
+      }
       depth -= 1;
     } else if (c === "{") {
       NEAR_PLACEHOLDER.lastIndex = i;
@@ -1346,7 +1395,7 @@ function readStatement(sql: string): StatementReading {
     code();
     word = "";
   }
-  return { nearSpellings, placeholders, comments, unclosed, firstWord, more };
+  return { nearSpellings, placeholders, queryVectors, comments, unclosed, firstWord, more };
 }
 
 /** `sql` with each of its comments read out, as readStatement reads them,
@@ -1786,18 +1835,30 @@ export async function searchRows(
   query: string,
   k = DEFAULT_SEARCH_K,
   question?: string,
+  embedder?: () => Embedder | null,
 ): Promise<RowSearchResult> {
   if (shape.primaryText === "") throw new Error(`${shape.table} has no text column to search`);
   // With the question, the platform's grader orders a wider pool and the
   // top k come back (ReadChecks).
   const rerank = question?.trim() ? { question: question.trim(), k } : undefined;
   const asked = rerank ? ([rerank] as const) : ([] as const);
-  const rows = shape.vectorColumn
-    ? await hosted.hybridSearch(shape.table, shape.primaryText, shape.vectorColumn, query, k, shape.projection, ...asked)
-    : await hosted.bm25Search(shape.table, shape.primaryText, query, k, shape.projection, ...asked);
+  // A column a writer filled with its own model is searched with the query
+  // embedded here (`embedder`, that model); without one that loads, the
+  // search is keyword alone rather than refused.
+  let vectorColumn = shape.vectorColumn;
+  let vector: number[] | undefined;
+  if (vectorColumn && shape.vectorEmbeddedHere) {
+    vector = await queryVectorHere(query, `${shape.table}.${vectorColumn}`, embedder);
+    if (!vector) vectorColumn = null;
+  }
+  const rows = !vectorColumn
+    ? await hosted.bm25Search(shape.table, shape.primaryText, query, k, shape.projection, ...asked)
+    : vector
+      ? await hosted.hybridSearch(shape.table, shape.primaryText, vectorColumn, query, k, shape.projection, rerank, vector)
+      : await hosted.hybridSearch(shape.table, shape.primaryText, vectorColumn, query, k, shape.projection, ...asked);
   return {
     query,
-    ranking: shape.vectorColumn ? "hybrid" : "keyword",
+    ranking: vectorColumn ? "hybrid" : "keyword",
     table: shape.table,
     key: shape.keyColumn,
     hits: rows.map((row) => rowHit(row, shape)),
@@ -2154,14 +2215,69 @@ export function foldEmbeds(sql: string, embeds: Record<string, string> | undefin
   return sql.replace(QUOTED_PLACEHOLDER, fold).replace(PLACEHOLDER, fold);
 }
 
+/** `query` embedded with `embedder` (the model a LOCAL_EMBEDDING_COLUMN is
+ * filled with), or undefined - said on stderr - when there is none, it
+ * cannot load, or it gives another width than such a column holds: a vector
+ * of another width ranks nothing, and the platform refuses it. */
+async function queryVectorHere(
+  query: string,
+  column: string,
+  embedder: (() => Embedder | null) | undefined,
+): Promise<number[] | undefined> {
+  try {
+    const model = embedder?.() ?? null;
+    if (!model) {
+      console.error(`${column} is filled on its writer's machine and no query embedder is configured here: searched by keyword`);
+      return undefined;
+    }
+    const [vector] = await model.embed([query]);
+    if (vector?.length === LOCAL_EMBEDDING_DIM) return vector;
+    console.error(`${model.model} gives ${vector?.length ?? 0} values where ${column} holds ${LOCAL_EMBEDDING_DIM}: searched by keyword`);
+  } catch (err) {
+    console.error(`the query embedder for ${column} could not run (${(err as Error).message}): searched by keyword`);
+  }
+  return undefined;
+}
+
+/** `sql` with each `{{q:"text"}}` - bare, or a whole string literal - that
+ * stands as the query vector of a vector_search or hybrid_search call over
+ * LOCAL_EMBEDDING_COLUMN replaced with the text embedded here, as the
+ * quoted CSV literal the platform substitutes for its own placeholders: the
+ * platform has no model for that column and refuses to embed a query for
+ * it. The column a placeholder searches is the string argument just before
+ * it - vector_search(table, column, vector, k), hybrid_search(table, text
+ * column, text, column, vector, k). Every other placeholder is left for the
+ * platform. Raises when the embedder cannot run or gives another width. */
+export async function embedLocalQueries(sql: string, embedder: () => Embedder | null): Promise<string> {
+  if (!sql.includes(LOCAL_EMBEDDING_COLUMN)) return sql;
+  const here = readStatement(sql).queryVectors.filter((q) => q.column === LOCAL_EMBEDDING_COLUMN);
+  if (here.length === 0) return sql;
+  const model = embedder();
+  if (!model) throw new Error(`the statement searches ${LOCAL_EMBEDDING_COLUMN}, which is embedded on its writer's machine, and no query embedder is configured here`);
+  const vectors = await model.embed(here.map((q) => q.text));
+  let out = "";
+  let copied = 0;
+  here.forEach((q, n) => {
+    if (vectors[n]?.length !== LOCAL_EMBEDDING_DIM) {
+      throw new Error(`${model.model} gives ${vectors[n]?.length ?? 0} values where ${LOCAL_EMBEDDING_COLUMN} holds ${LOCAL_EMBEDDING_DIM}`);
+    }
+    out += `${sql.slice(copied, q.at)}'${vectors[n].join(",")}'`;
+    copied = q.at + q.length;
+  });
+  return out + sql.slice(copied);
+}
+
 /** `sql` over the rows of a hosted table: the same read-only guard, then the
  * statement runs on the platform with its placeholders folded into the form
- * the platform embeds. */
+ * the platform embeds - those over a column filled on its writer's machine
+ * embedded here first, with `embedder` (embedLocalQueries). */
 export async function runSqlRows(
   hosted: Pick<HostedDb, "querySqlChecked">,
   sql: string,
   embeds?: Record<string, string>,
   checks: ReadChecks = {},
+  embedder?: () => Embedder | null,
 ): Promise<CheckedRows> {
-  return hosted.querySqlChecked(foldEmbeds(guardSql(sql), embeds), checks);
+  const folded = foldEmbeds(guardSql(sql), embeds);
+  return hosted.querySqlChecked(embedder ? await embedLocalQueries(folded, embedder) : folded, checks);
 }
