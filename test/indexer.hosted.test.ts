@@ -614,7 +614,7 @@ describe("a build with a platform database (the platform embeds)", () => {
     writeSmallFixture(root);
     const small = fakePlatform();
     const stats = await indexRepo({ root, db, hosted: small.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "platform" });
-    expect(small.ops()).toContain("append");
+    expect(chunkOps(small.calls)).toContain("append");
     expect(small.loads).toHaveLength(0);
 
     process.env.CX_LOAD_JOB_MIN_CHUNKS = String(stats.chunks);
