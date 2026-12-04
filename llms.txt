@@ -9,7 +9,7 @@
 
 SuperGrep is built on infino (https://github.com/infino-ai/infino), a
 retrieval engine that runs SQL, full-text (BM25) and vector search over one
-copy of the data. Try it live at https://infino.ai/supergrep.
+copy of the data.
 
 ## Start here
 
@@ -22,9 +22,12 @@ copy of the data. Try it live at https://infino.ai/supergrep.
   `claude plugin marketplace add infino-ai/supergrep` then
   `claude plugin install code-context@infino-ai`. Any directory a session
   opens is indexed on its first question; `find`, `sql` and `read` need no
-  account and upload nothing. `search` needs one: the person runs
-  `npx -y @infino-ai/code-context login --platform https://api.supergrep.infino.ai` once, in a
-  terminal - it asks, creates a free account (key at `~/.infino/key`, mode
+  account and upload nothing. `search` needs an Infino Cloud account: the
+  person creates an API key in the Infino Cloud console at
+  https://platform.infino.ws and runs
+  `npx -y @infino-ai/code-context login --api-key-file <keyfile>` once, in a
+  terminal - it checks the key against https://api.platform.infino.ws, asks
+  before anything is uploaded, stores the key at `~/.infino/key` (mode
   600), and every directory after that has `search` too, each in its own
   database, uploaded the first time `search` is used in it. `cx
   install` writes a per-repository `.mcp.json` entry for other clients.

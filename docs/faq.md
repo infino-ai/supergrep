@@ -26,8 +26,8 @@ line, cited `path:line`, complete and unranked, with no file scanned.
 
 Not unless you ask it to. Without an account there is no key and no upload:
 `find` and plain `sql` run offline over the keyword index. The opt-in is an
-account (`cx login --platform`, which asks you first; or `--db`, next
-question), which keeps each directory's index in a database you own on the
+account (`cx login` with an API key from the Infino Cloud console, which
+asks you first; or `--db`, next question), which keeps each directory's index in a database you own on the
 Infino platform; that is where embeddings are computed and where `search`
 and semantic `sql` run. A directory is uploaded the first time you use
 one of those in it, never before.

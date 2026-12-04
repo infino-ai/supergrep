@@ -16,9 +16,10 @@ questions about a codebase without crawling files into the context window.
 the Infino cloud, over the same index's platform copy, where the embeddings
 are computed: a bearer key authenticates the connection, and the platform's
 own model embeds that copy by default. Without an account the server is
-`find`, plain `sql` and `read`, with no key and nothing uploaded. `cx login
---platform` gets the account (it asks the person first - the agent never
-agrees on their behalf), and with one stored the server serves every
+`find`, plain `sql` and `read`, with no key and nothing uploaded. `cx login`
+stores an API key the person created in the Infino Cloud console (it asks
+them before anything is uploaded - the agent never agrees on their behalf),
+and with one stored the server serves every
 directory a session opens, each in its own database, so the Claude Code
 plugin needs nothing per project. It is built on the
 [infino](https://github.com/infino-ai/infino) engine, which runs SQL,

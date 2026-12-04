@@ -100,29 +100,27 @@ claude plugin install supergrep@infino-ai
 
 That is the setup. Open Claude Code in any directory - a repository, a folder of logs, your notes, anything - and ask a question. The first question indexes the directory, and `find`, `sql` and `read` answer from then on. Nothing is configured per directory, no account exists yet, and nothing has left your machine.
 
-`search` is the cloud half - the embeddings run on the Infino platform, over a copy of the index kept there - and it needs an account. The first time a question needs it, Claude tells you the one command and does not run it, because it is yours to run. Once, in a terminal:
+`search` is the cloud half - the embeddings run on the Infino platform, over a copy of the index kept there - and it needs an Infino Cloud account. The first time a question needs it, Claude tells you the one command and does not run it, because it is yours to run.
+
+**Get an API key.** Create one in the Infino Cloud console at [platform.infino.ws](https://platform.infino.ws). It is a string beginning `inf_…`; treat it like a password. Save it to a file, then sign in once per machine, in a terminal:
 
 ```bash
-npx -y @infino-ai/code-context login --platform https://api.supergrep.infino.ai
+npx -y @infino-ai/code-context login --api-key-file <keyfile>
 ```
 
-**A free account, no credit card required.** There is no form, no email, no password and no card, and nothing is created without your say-so: the command tells you that the contents of the directories you use `search` in will be uploaded to Infino, asks, and only on your yes creates the account and stores its key at `~/.infino/key`, mode 600, readable only by you. No config file ever holds a key or a path to one. Infino is SOC 2 Type 2 certified.
+The key comes from a file or standard input, never from an argument - argv is readable by every process on the machine. The command checks the key against `https://api.platform.infino.ws`, tells you that the contents of the directories you use `search` in will be uploaded to Infino, asks, and stores the key at `~/.infino/key`, mode 600, readable only by you. No config file ever holds a key or a path to one. Infino is SOC 2 Type 2 certified.
 
-**Keep that key.** Because the free account asks for no email and no card, the key is the only thing that identifies you: it is how you get back in, and nothing else can. Back it up somewhere safe. When you add your details in the Infino console the same account gains a sign-in, and keys can be managed from there.
-
-Restart the session and every directory you open has all three tools. Each one gets its own database on your account, named after the directory and loaded the first time you use `search` there - a directory you only ever `find` in is never uploaded. One server answers for every directory a session touches: the tools take a `path`, so a session that spans several projects names the one it means. When the free credit runs out, add billing details and a card to the same account; `find` and plain `sql` keep working throughout.
-
-### If you already have an Infino account
-
-Sign in once per machine instead. The key comes from a file or standard input, never from an argument - argv is readable by every process on the machine - and `--yes` is the same agreement the sign-up asks for, since a piped key leaves no terminal to ask on:
+A key piped in leaves no terminal to ask on, so `--yes` gives the same agreement:
 
 ```bash
-npx -y @infino-ai/code-context login --db https://api.supergrep.infino.ai --yes < keyfile
+npx -y @infino-ai/code-context login --yes < keyfile
 ```
+
+Restart the session and every directory you open has all three tools. Each one gets its own database on your account, named after the directory and loaded the first time you use `search` there - a directory you only ever `find` in is never uploaded. One server answers for every directory a session touches: the tools take a `path`, so a session that spans several projects names the one it means. `find` and plain `sql` keep working whatever the state of the account. `login --show` reports what is stored and `login --logout` forgets the key.
 
 ### Other MCP clients, and one entry per repository
 
-Cursor, Codex CLI, Gemini CLI, Windsurf and Cline take the same server over stdio. `cx install` in a repository writes its entry into `.mcp.json` there (`--config` for another client's file); with the account stored it names the repository's database and nothing else, `--local-only` writes the keyword-only entry, and `install --platform https://api.supergrep.infino.ai` is the sign-up and the entry in one for a machine with no account. [The reference](docs/reference.md#cli) has every flag, and [CONTRIBUTING](CONTRIBUTING.md) how to build from source.
+Cursor, Codex CLI, Gemini CLI, Windsurf and Cline take the same server over stdio. `cx install` in a repository writes its entry into `.mcp.json` there (`--config` for another client's file); with the account stored it names the repository's database and nothing else, and `--local-only` writes the keyword-only entry, which is also what a machine with no account gets. [The reference](docs/reference.md#cli) has every flag, and [CONTRIBUTING](CONTRIBUTING.md) how to build from source.
 
 ### Hermes
 
@@ -174,7 +172,7 @@ The index is plain files under `.infino/` in the directory you indexed. Keyword 
 Signed in, `cx index` loads the platform copy in the same pass - the directory's own database on your account, so `search` sees the same content as `find`. To load a database you name instead:
 
 ```bash
-cx index --db https://api.supergrep.infino.ai/<database>
+cx index --db https://api.platform.infino.ws/<database>
 ```
 
 `--embed-provider platform` (the default) has the platform fill that table's vectors with its own model, server-side; `local` embeds on this machine and ships the vectors instead.
@@ -212,7 +210,7 @@ For a corpus too big for your laptop - years of logs, a document dump, anything 
 **2. Submit the job.** One `POST`, naming the bucket and prefix, and it returns straight away - the build runs on the platform, not in the request:
 
 ```bash
-curl -sS -X POST https://api.supergrep.infino.ai/v1/hydrate/<database> \
+curl -sS -X POST https://api.platform.infino.ws/v1/hydrate/<database> \
   -H "authorization: Bearer $(cat ~/.infino/key)" \
   -H 'content-type: application/json' \
   -d '{
@@ -234,7 +232,7 @@ Leave `fts` and `embed` out and the job reads a sample and picks the roles itsel
 **3. Follow it.** The reply carries the state, how far it has got, the schema it settled on, and what it has cost so far:
 
 ```bash
-curl -sS "https://api.supergrep.infino.ai/v1/hydrate/<database>?table=logs" \
+curl -sS "https://api.platform.infino.ws/v1/hydrate/<database>?table=logs" \
   -H "authorization: Bearer $(cat ~/.infino/key)"
 ```
 
@@ -242,12 +240,12 @@ States are `pending`, `running`, `cancelling`, `stopped`, `succeeded`, `failed`.
 
 ```bash
 # resume where it left off
-curl -sS -X POST https://api.supergrep.infino.ai/v1/hydrate/<database> -H "authorization: Bearer $(cat ~/.infino/key)" \
+curl -sS -X POST https://api.platform.infino.ws/v1/hydrate/<database> -H "authorization: Bearer $(cat ~/.infino/key)" \
   -H 'content-type: application/json' \
   -d '{"table":"logs","source":{"kind":"bucket","bucket":"<your-bucket>","prefix":"exports/logs/"},"resume":true}'
 
 # stop a running job at its next commit boundary
-curl -sS -X DELETE "https://api.supergrep.infino.ai/v1/hydrate/<database>?table=logs" \
+curl -sS -X DELETE "https://api.platform.infino.ws/v1/hydrate/<database>?table=logs" \
   -H "authorization: Bearer $(cat ~/.infino/key)"
 ```
 

@@ -25,16 +25,11 @@
 
 import { createInterface } from "node:readline";
 import { bold, dim, yellow } from "./output.js";
-import { keyFilePath, readStoredAccount, writeStoredAccount } from "./keystore.js";
+import { readStoredAccount, writeStoredAccount } from "./keystore.js";
 
 /** What is disclosed before anything is uploaded. Written to be read once, by
- * someone who did not go looking for it.
- *
- * `newAccount` adds the second thing being agreed to when this machine has no
- * account yet: one will be created. That is a separate fact from the upload
- * and it belongs in the same breath - somebody who would say yes to indexing
- * might still not want an account made for them. */
-export function consentNotice(baseUrl: string, database: string, root: string, newAccount = false): string {
+ * someone who did not go looking for it. */
+export function consentNotice(baseUrl: string, database: string, root: string): string {
   const lines = [
     `${bold("The cloud tools upload this repository's contents.")}`,
     ``,
@@ -44,7 +39,7 @@ export function consentNotice(baseUrl: string, database: string, root: string, n
     `  Every later sync sends what changed.`,
     ``,
   ];
-  return noticeTail(lines, newAccount);
+  return noticeTail(lines);
 }
 
 /** The same disclosure for a sign-in that covers the whole machine rather
@@ -54,7 +49,7 @@ export function consentNotice(baseUrl: string, database: string, root: string, n
  * is agreed to here is the contents of each of those directories, the first
  * time a cloud tool is used in it. Said in those words: a person who agrees
  * to "this repository" has not agreed to the next one. */
-export function machineConsentNotice(baseUrl: string, newAccount = false): string {
+export function machineConsentNotice(baseUrl: string): string {
   const lines = [
     `${bold("The cloud tools upload the contents of the directories you use them in.")}`,
     ``,
@@ -65,22 +60,11 @@ export function machineConsentNotice(baseUrl: string, newAccount = false): strin
     `  is uploaded until you use search in it.`,
     ``,
   ];
-  return noticeTail(lines, newAccount);
+  return noticeTail(lines);
 }
 
-/** The part of the notice both scopes share: the account, when one will be
- * made, and what stays local either way. */
-function noticeTail(lines: string[], newAccount: boolean): string {
-  if (newAccount) {
-    lines.push(
-      `  This machine has no Infino account, so one will be ${bold("created for you")} -`,
-      `  no email, no password and no card - with free credit to start on. Its`,
-      `  key is stored at ${keyFilePath()}, readable only by you.`,
-      `  When the credit runs out, search stops and says so; adding`,
-      `  billing details then is a choice, not a renewal you have agreed to.`,
-      ``,
-    );
-  }
+/** The part of the notice both scopes share: what stays local either way. */
+function noticeTail(lines: string[]): string {
   lines.push(
     `  find and plain sql do not upload anything. They read the index on`,
     `  this disk, and they keep working if you say no.`,
@@ -115,8 +99,6 @@ export interface ConsentDeps {
   interactive?: boolean;
   /** Clock, so a test can assert the recorded timestamp. */
   now?: () => Date;
-  /** Whether agreeing also creates an account, which the notice must say. */
-  newAccount?: boolean;
   /** Whether the agreement covers every directory the cloud tools are used
    * in on this machine (`cx login`) rather than the one repository being
    * installed; the notice then says so (`machineConsentNotice`). */
@@ -142,18 +124,15 @@ export async function askUploadConsent(
   if (!interactive) return "no-terminal";
 
   const machine = deps.machine === true;
-  console.log(machine ? machineConsentNotice(baseUrl, deps.newAccount === true) : consentNotice(baseUrl, database, root, deps.newAccount === true));
+  console.log(machine ? machineConsentNotice(baseUrl) : consentNotice(baseUrl, database, root));
   console.log("");
   const what = machine ? "the contents of the directories you use search in" : "this repository's contents";
-  const question = deps.newAccount === true ? `Create a free Infino account and upload ${what}? [y/N] ` : `Upload ${what} to Infino? [y/N] `;
-  const answer = (await (deps.ask ?? promptStdin)(question)).trim().toLowerCase();
+  const answer = (await (deps.ask ?? promptStdin)(`Upload ${what} to Infino? [y/N] `)).trim().toLowerCase();
   if (answer !== "y" && answer !== "yes") {
     console.log(yellow("Not uploading."));
     return "declined";
   }
-  // Recorded only when there is an account to record it against. With none
-  // yet, the caller records it after provisioning - so a trial that fails
-  // does not leave consent on file for an account that never existed.
+  // Recorded only when there is an account to record it against.
   recordUploadConsent((deps.now ?? (() => new Date()))().toISOString());
   return "granted";
 }

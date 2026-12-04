@@ -29,6 +29,8 @@ import {
   DEFAULT_FIND_LIMIT,
   MAX_FIND_LIMIT,
   API_KEY_ENV,
+  CONSOLE_URL,
+  DEFAULT_PLATFORM_URL,
   DEFAULT_DB_TIMEOUT_MS,
   DEFAULT_DB_COLD_START_SECS,
   DEFAULT_CAPS,
@@ -92,7 +94,7 @@ Examples:
           FROM bm25_search('chunks','content','vector index', 300) \\
           GROUP BY path ORDER BY lines DESC LIMIT 10"
   cx mcp                              serve the MCP tools over stdio (find and plain sql locally; search and ranked sql on the platform)
-  cx login --db https://host < key    store this machine's account once (key at mode 600)
+  cx login < keyfile                  store this machine's account once (key at mode 600)
   cx install                          write the MCP entry into .mcp.json - with an account stored,
                                       this also registers the repo's database and enables search,
                                       with no flags and no key in the config
@@ -206,10 +208,10 @@ program
 
 program
   .command("login")
-  .description("sign this machine in to Infino once - get a free account, or store a key you have - so every directory after that needs no flag")
-  .option("--platform [url]", "get a free account on this platform, https://host (or CX_PLATFORM_URL); asks you first, then stores the key")
-  .option("--db <url>", "the platform a key you already have belongs to, https://host")
-  .option("--api-key-file <path>", "file holding that key (default: read it from standard input)")
+  .description("sign this machine in to Infino once, with an API key from the Infino Cloud console, so every directory after that needs no flag")
+  .option("--platform [url]", "no longer creates an account: fails, and says how to sign in with a key")
+  .option("--db <url>", `the platform the key belongs to, https://host (default: the one stored, else CX_PLATFORM_URL, else Infino Cloud, ${DEFAULT_PLATFORM_URL})`)
+  .option("--api-key-file <path>", "file holding the key (default: read it from standard input)")
   .option("--yes", "agree to uploading the contents of the directories you use search in, without being asked (a piped key has no terminal to ask on)")
   .option("--console-url <url>", "where a human manages billing on this platform, shown when the account runs out of credit")
   .option("--show", "report the stored account and change nothing")
@@ -217,18 +219,16 @@ program
   .addHelpText(
     "after",
     `
-No account yet - one command, asked before anything is created or sent:
+Create an API key in the Infino Cloud console at ${CONSOLE_URL}.
+The key is never an argument - argv is readable by every process on this
+machine - so it comes from a file or from standard input:
 
-  cx login --platform https://host
+  cx login --api-key-file ~/Downloads/key.txt    asks before anything is uploaded
+  cx login --yes < keyfile                       agrees to uploads without being asked
+  pbpaste | cx login --yes
 
-A key you already have is never an argument - argv is readable by every
-process on this machine - so it comes from a file or from standard input:
-
-  cx login --db https://host --yes < keyfile
-  pbpaste | cx login --db https://host --yes
-  cx login --db https://host --api-key-file ~/Downloads/key.txt
-
-Either way the key is stored at mode 600 and used from then on: with the
+The key is checked against ${DEFAULT_PLATFORM_URL} (--db https://host
+for another platform), stored at mode 600 and used from then on: with the
 Claude Code plugin, every directory you open has all four tools, and \`cx
 install\` in a repository writes an entry for other clients. No config file
 ever names a key.`,
@@ -247,7 +247,7 @@ hostedOptions(
     .option("--npx", "force an npx entry pinned to this version, when the default would run this build")
     .option("--local-only", "write a local-tools-only entry even when this machine has an account")
     .option("--yes", "agree to uploading this repository's contents without being asked (for scripts with no terminal)")
-    .option("--platform <url>", "platform to ask for a free account on a first install, https://host (or CX_PLATFORM_URL)")
+    .option("--platform <url>", "the platform this install is meant for, https://host (or CX_PLATFORM_URL): refused when this machine is signed in to another")
     .option("--uninstall", "remove the server entry instead of writing it")
     .option("--dry-run", "print the entry that would be written and change nothing")
     .option("-C, --path <dir>", "repo root (default: current directory)"),

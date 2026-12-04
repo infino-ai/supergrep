@@ -22,6 +22,36 @@ import {
 
 const KEY = "inf_0123456789abcdef_deadbeefdeadbeefdeadbeefdeadbeef";
 
+describe("an account stored for a host that is no longer used", () => {
+  // A key is only ever sent to the host it was issued for. One left behind by
+  // an earlier version, for a host this version does not use, is therefore
+  // not offered to anything that asks for the stored key: a `--db` naming
+  // another platform would otherwise carry it there.
+  it.each(["https://api.supergrep.infino.ai", "https://supergrep.infino.ai/", "https://api-supergrep.infino.ai"])(
+    "ignores the key and the account for %s, saying so in one line that names no key",
+    (baseUrl) => {
+      writeStoredKey(KEY);
+      writeStoredAccount({ baseUrl, storedAt: "2026-09-08T00:00:00.000Z", uploadConsentAt: "2026-09-08T00:00:00.000Z" });
+      expect(readStoredKey()).toBeUndefined();
+      expect(readStoredAccount()).toBeUndefined();
+      const notices = warnings.filter((w) => w.includes("is ignored"));
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain(new URL(baseUrl).host);
+      expect(notices[0]).toContain("cx login");
+      expect(notices[0]).not.toContain(KEY);
+      // The file is still there for `cx login --logout` to remove.
+      expect(removeStoredKey()).toBe(true);
+    },
+  );
+
+  it("keeps serving a key stored for any other host", () => {
+    writeStoredKey(KEY);
+    writeStoredAccount({ baseUrl: "https://api.platform.infino.ws", storedAt: "2026-09-08T00:00:00.000Z" });
+    expect(readStoredKey()).toBe(KEY);
+    expect(readStoredAccount()?.baseUrl).toBe("https://api.platform.infino.ws");
+  });
+});
+
 let dir: string;
 let warnings: string[];
 
