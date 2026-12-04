@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as arrow from "apache-arrow";
 import { connect, type Connection } from "@infino-ai/infino";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { APPEND_BATCH, TABLE } from "../src/core/config.js";
 import { HostedDb } from "../src/core/hosted.js";
 import {
@@ -1132,6 +1132,45 @@ describe("the platform's record of its table", () => {
       expect(reloaded.hosted!.fromRecord).toBeUndefined();
       expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
       expect((JSON.parse(String(platform.record(RECORD_BUILD_TABLE)![0].manifest)) as Manifest).origin).toBe("hosted");
+    }
+  });
+
+  it("replaces a table under its names that is not its record, with a warning naming it, and its own record without one", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const warned = (): string[] => warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("does not read as this index's record"));
+    try {
+      // Both names already hold someone else's rows: a build replaces them, and says which.
+      const platform = fakePlatform();
+      const theirs = platform.db();
+      await theirs.createTable(RECORD_BUILD_TABLE, [{ name: "manifest", type: "large_utf8" }], { fts: [] });
+      await theirs.appendRows(RECORD_BUILD_TABLE, [{ manifest: '{"release":"2026.11"}' }]);
+      await theirs.createTable(RECORD_FILES_TABLE, [{ name: "path", type: "large_utf8" }, { name: "hash", type: "large_utf8" }], { fts: [] });
+      await theirs.appendRows(RECORD_FILES_TABLE, [{ path: "invoices/7", hash: "paid" }]);
+      const stats = await build(platform);
+      expect(stats.hostedError).toBeUndefined();
+      expect(warned()).toHaveLength(2);
+      expect(warned()[0]).toContain(RECORD_BUILD_TABLE);
+      expect(warned()[1]).toContain(RECORD_FILES_TABLE);
+      expect(recorded(platform)).toEqual(Object.fromEntries(Object.entries(readFileState(dir)!.files).map(([path, e]) => [path, e.hash])));
+
+      // A reload over its own record, whole or left unfinished, warns of nothing.
+      warn.mockClear();
+      await build(platform, { reloadPlatform: true });
+      await platform.db().dropTable(RECORD_BUILD_TABLE);
+      await build(platform, { reloadPlatform: true });
+      expect(warned()).toEqual([]);
+
+      // A sync that gives a table its record replaces a stranger's build table the same way.
+      platform.forgetRecord();
+      await theirs.createTable(RECORD_BUILD_TABLE, [{ name: "manifest", type: "large_utf8" }], { fts: [] });
+      await theirs.appendRows(RECORD_BUILD_TABLE, [{ manifest: "not ours" }]);
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(outcome.action).toBe("noop");
+      expect(warned()).toHaveLength(1);
+      expect(warned()[0]).toContain(RECORD_BUILD_TABLE);
+      expect((JSON.parse(String(platform.record(RECORD_BUILD_TABLE)![0].manifest)) as Manifest).origin).toBe("hosted");
+    } finally {
+      warn.mockRestore();
     }
   });
 

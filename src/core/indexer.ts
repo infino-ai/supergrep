@@ -98,6 +98,7 @@ import {
 import { EMBEDDING_COLUMN, PLATFORM_EMBEDDER_MODEL, PLATFORM_EMBEDDER_PROVIDER } from "./context.js";
 import { HostedError, rowsToIpc, type HostedDb, type HostedIndexes, type JsonColumn } from "./hosted.js";
 import { createDatabase } from "./account-api.js";
+import { yellow } from "./output.js";
 import { loadRows, writeRows, type TextRow } from "./platform-load.js";
 import {
   diffFiles,
@@ -926,8 +927,13 @@ async function writeRecord(hosted: HostedDb, tables: string[], state: FileState,
 
 /** The record's first half: the build row dropped and the files table
  * replaced by an empty one. Until closeRecord, the database holds a files
- * table with no build row, which says the record is unfinished. */
+ * table with no build row, which says the record is unfinished. A table under
+ * either name that does not read as this index's record is replaced all the
+ * same, with a warning naming it: the names are this index's. */
 async function openRecord(hosted: HostedDb, tables: string[], meter: HostedMeter): Promise<void> {
+  for (const { table, why } of await strangeRecordTables(hosted, tables)) {
+    console.error(yellow(`! the platform database's ${table} table does not read as this index's record (${why}) - it is replaced by this index's record`));
+  }
   if (tables.includes(RECORD_BUILD_TABLE)) {
     await hosted.dropTable(RECORD_BUILD_TABLE, true);
     meterHostedCall(meter, hosted);
@@ -938,6 +944,52 @@ async function openRecord(hosted: HostedDb, tables: string[], meter: HostedMeter
   }
   await hosted.createTable(RECORD_FILES_TABLE, RECORD_FILES_COLUMNS, NO_INDEXES);
   meterHostedCall(meter, hosted);
+}
+
+/** The tables under the record's names, of those `tables` lists, whose rows
+ * do not read as this index's record, each with why: a build row that is not
+ * a manifest of this index's table, or a files row that is not a path and a
+ * content hash. A build row of this index's vouches for the files table
+ * beside it, which only this index writes before it; an empty table loses
+ * nothing when it is replaced and is not named. One read of a few rows each. */
+async function strangeRecordTables(hosted: HostedDb, tables: string[]): Promise<Array<{ table: string; why: string }>> {
+  const strange: Array<{ table: string; why: string }> = [];
+  const sample = async (sql: string): Promise<RowRecord[] | string> => {
+    try {
+      return await hosted.querySql(sql);
+    } catch (err) {
+      return `unreadable as one: ${(err as Error).message}`;
+    }
+  };
+  let buildVouches = false;
+  if (tables.includes(RECORD_BUILD_TABLE)) {
+    const rows = await sample(`SELECT manifest FROM ${RECORD_BUILD_TABLE} LIMIT 2`);
+    if (typeof rows === "string") strange.push({ table: RECORD_BUILD_TABLE, why: rows });
+    else if (rows.some((row) => !isRecordManifest(row.manifest))) strange.push({ table: RECORD_BUILD_TABLE, why: `a row is not a manifest of the ${TABLE} table` });
+    else buildVouches = rows.length > 0;
+  }
+  if (tables.includes(RECORD_FILES_TABLE) && !buildVouches) {
+    const rows = await sample(`SELECT path, hash FROM ${RECORD_FILES_TABLE} LIMIT 2`);
+    if (typeof rows === "string") strange.push({ table: RECORD_FILES_TABLE, why: rows });
+    else if (rows.some((row) => typeof row.path !== "string" || row.path === "" || typeof row.hash !== "string" || !RECORD_HASH.test(row.hash))) {
+      strange.push({ table: RECORD_FILES_TABLE, why: "a row is not a path and a content hash" });
+    }
+  }
+  return strange;
+}
+
+/** A record row's hash: a file's content hash, or "" for a path being applied. */
+const RECORD_HASH = /^(?:[0-9a-f]{40})?$/;
+
+/** Whether a build row's `manifest` is one this index wrote, of any version:
+ * JSON of an object naming the chunks table, from a platform build. */
+function isRecordManifest(value: unknown): boolean {
+  try {
+    const manifest = JSON.parse(String(value)) as Partial<Manifest> | null;
+    return typeof manifest === "object" && manifest !== null && manifest.table === TABLE && manifest.origin === "hosted";
+  } catch {
+    return false;
+  }
 }
 
 /** The record's second half: every file's row, then the build row last. */
