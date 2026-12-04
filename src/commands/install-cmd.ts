@@ -47,7 +47,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { bold, dim, green, yellow } from "../core/output.js";
-import { API_KEY_ENV } from "../core/config.js";
+import { API_KEY_ENV, MEMORY_ENV, MEMORY_ON } from "../core/config.js";
 import { DATA_SERVER_PACKAGE } from "../core/moved.js";
 import { HostedError } from "../core/hosted.js";
 import { createDatabase, databaseNameFor, requestTrial, type Trial } from "../core/account-api.js";
@@ -77,9 +77,9 @@ const ANSWER_HOOK_EVENT = "PostToolUse";
 /** The event of an earlier version's `answer-input` hook, taken out the same
  * way. */
 const ANSWER_INPUT_HOOK_EVENT = "PreToolUse";
-/** The event of the Stop hook the install writes (`answer-figures`). A Stop
- * entry has no matcher: it runs on every stop and decides from the
- * transcript. */
+/** The event of the Stop hooks the install writes (`answer-figures`,
+ * `memory`). A Stop entry has no matcher: it runs on every stop and decides
+ * from the transcript. */
 const ANSWER_STOP_HOOK_EVENT = "Stop";
 /** Every event our hook entries live, or once lived, under. */
 const ANSWER_HOOK_EVENTS = [ANSWER_HOOK_EVENT, ANSWER_INPUT_HOOK_EVENT, ANSWER_STOP_HOOK_EVENT];
@@ -91,8 +91,8 @@ const STOP_HOOK_ARGS = ["answer-stop"];
 const DUE_HOOK_ARGS = ["answer-due"];
 /** The `hook` subcommand's arguments for the figures Stop entry. */
 const FIGURES_HOOK_ARGS = ["answer-figures"];
-/** The `hook` subcommand's arguments for an earlier version's memory Stop
- * entry, recognised to take it out. */
+/** The `hook` subcommand's arguments for the memory Stop entry, before the
+ * server it belongs to and the platform flags it carries. */
 const MEMORY_HOOK_ARGS = ["memory"];
 /** The flag naming the server a Stop entry belongs to. */
 const SERVER_FLAG = "--server";
@@ -108,8 +108,10 @@ const regexLiteral = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** How server `name`'s Stop entries running one of `events` are
  * recognised: each runs `hook <event> --server <name>`, so two servers
- * installed in one project keep their own, and an install or uninstall of
- * one server never removes another's. */
+ * installed in one project keep their own. The memory entry carries its
+ * server's database, and memory waits on the answer-stop and figures entries
+ * (commands/hook-cmd.ts `memoryRows`), so an install or uninstall of one
+ * server must never remove another's. */
 const stopHookCommand = (name: string, events: string[][] = [STOP_HOOK_ARGS, FIGURES_HOOK_ARGS, MEMORY_HOOK_ARGS]) =>
   new RegExp(` hook (${events.map((a) => regexLiteral(a.join(" "))).join("|")}) ${SERVER_FLAG} ${regexLiteral(shellQuote(name))}(\\s|$)`);
 
@@ -196,6 +198,10 @@ export interface InstallCmdOptions {
   /** The platform a first install asks for a free account, when this machine
    * has none. Overrides CX_PLATFORM_URL. */
   platform?: string;
+  /** Internal: the entry is written beside the Stop hooks, the memory one
+   * among them, so it tells the server to recall memory. Decided by
+   * `installCmd` from the target config and the platform half, never a flag. */
+  withHooks?: boolean;
 }
 
 /** Injected for tests: the platform, and the person at the terminal. */
@@ -216,8 +222,10 @@ interface ServerEntry {
   command: string;
   args: string[];
   alwaysLoad?: boolean;
-  /** The data server's settings (`dataServerEntry`); the code server's
-   * entry has none. */
+  /** On the code server's entry, set when the Stop hooks are written too:
+   * the server then recalls the memory the memory hook writes
+   * (core/memory.ts). On the data server's, its settings
+   * (`dataServerEntry`). */
   env?: Record<string, string>;
 }
 
@@ -435,8 +443,10 @@ function runningFromPackage(): boolean {
  * fetched, or an installed copy being used to write an entry for a checkout. */
 export function serverEntry(opts: InstallCmdOptions, version: string): ServerEntry {
   const tail = ["mcp", ...platformArgs(opts)];
+  // The hooks bring memory too (`memoryHookEntry`), so the server recalls it.
+  const env = opts.withHooks ? { env: { [MEMORY_ENV]: MEMORY_ON } } : {};
   const [command, head] = commandFor(opts, version);
-  return { command, args: [...head, ...tail], alwaysLoad: true };
+  return { command, args: [...head, ...tail], alwaysLoad: true, ...env };
 }
 
 /** The name of the second entry an install with an account writes beside
@@ -534,6 +544,17 @@ export function answerFiguresHookEntry(opts: InstallCmdOptions, version: string,
   return { hooks };
 }
 
+/** The memory Stop entry: `cx hook memory --server <name>` with the
+ * platform flags, run on every stop, writing the turn's question, final
+ * answer and the files the model wrote to the database's memory
+ * (commands/hook-cmd.ts, core/memory.ts). It carries the flags because it is
+ * the one hook that talks to the platform. Matcher-less like the other Stop
+ * entries, and the server's by its command (`stopHookCommand`). */
+export function memoryHookEntry(opts: InstallCmdOptions, version: string, name: string): HookEntry {
+  const { hooks } = hookEntry(opts, version, name, [...MEMORY_HOOK_ARGS, SERVER_FLAG, name, ...platformArgs(opts)]);
+  return { hooks };
+}
+
 /** One hook entry running this package's `hook` command with `args`, on the
  * `answer` tool. */
 function hookEntry(opts: InstallCmdOptions, version: string, name: string, args: string[]): HookEntry {
@@ -592,10 +613,11 @@ const ANSWER_MATCHER = /^mcp__(.+)__answer$/;
 export type AnswerHooks = Record<string, HookEntry[]>;
 
 /** The hook entries the install writes beside a platform entry: the
- * figures Stop entry. */
+ * figures Stop entry and memory's. `opts.db` is the database the install
+ * resolved, which the memory entry writes to. */
 export function answerHooks(opts: InstallCmdOptions, version: string, name: string): AnswerHooks {
   return {
-    [ANSWER_STOP_HOOK_EVENT]: [answerFiguresHookEntry(opts, version, name)],
+    [ANSWER_STOP_HOOK_EVENT]: [answerFiguresHookEntry(opts, version, name), memoryHookEntry(opts, version, name)],
   };
 }
 
@@ -612,7 +634,7 @@ export function answerHookCount(hooks: AnswerHooks): number {
  * The answer-stop and figures entries an earlier version wrote were shared
  * by every server installed in the project. This install takes them, so
  * each other server with answer hooks gets its own in their place
- * (`heirs`): none is left without its Stop hook. */
+ * (`heirs`): none is left without the Stop hooks its memory waits on. */
 function withAnswerHooks(
   config: Config,
   name: string,
@@ -969,7 +991,8 @@ export async function installCmd(
   }
 
   const setup = await resolvePlatform(opts, root, deps);
-  // With a platform database the Stop hook is written beside the entry.
+  // With a platform database the Stop hooks are written beside the entry,
+  // and the entry tells the server to recall the memory one of them writes.
   const hookable = SERVER_NAME.test(name);
   const withHooks = hooksHere && Boolean(setup.db) && hookable;
   if (hooksHere && setup.db && !hookable) {
@@ -978,7 +1001,7 @@ export async function installCmd(
         `so its hooks would never see its tools. Re-run with letters, digits, "-" and "_" only to add them.`,
     );
   }
-  const entry = serverEntry({ ...opts, db: setup.db }, version);
+  const entry = serverEntry({ ...opts, db: setup.db, withHooks }, version);
   const existed = name in servers;
   // With an account, the data server beside the code server, on the same
   // database with the same key; without one, the code server alone, and a
@@ -1022,7 +1045,7 @@ export async function installCmd(
   }
   if (hookCount) {
     console.log(
-      `  ${dim(`${hookCount} hook in ${settingsPath}: the model is sent back once to compute with sql any figure of its answer no tool result holds`)}`,
+      `  ${dim(`${hookCount} hooks in ${settingsPath}: the model is sent back once to compute with sql any figure of its answer no tool result holds, and each turn is kept in the database's memory`)}`,
     );
   }
   for (const note of setup.notes) console.log(dim(note));

@@ -18,7 +18,7 @@ import { Command, Option } from "commander";
 import { indexCmd, type IndexCmdOptions } from "./commands/index-cmd.js";
 import { EXIT_INDEX_BUSY, IndexBusyError } from "./core/index-lock.js";
 import { installCmd, type InstallCmdOptions } from "./commands/install-cmd.js";
-import { hookCmd, type HookCmdOptions } from "./commands/hook-cmd.js";
+import { HOOK_MEMORY, HOOK_MEMORY_SEND, hookCmd, type HookCmdOptions } from "./commands/hook-cmd.js";
 import { loginCmd, type LoginCmdOptions } from "./commands/login-cmd.js";
 import { findCmd, searchCmd, sqlCmd, statusCmd, usageCmd } from "./commands/query-cmds.js";
 import { savingsCmd } from "./commands/savings-cmd.js";
@@ -296,17 +296,28 @@ hostedOptions(
     .command("hook")
     .description(
       "(run by Claude Code) a hook `cx install` wrote: " +
-        "`hook answer-figures` sends the model back once to compute with sql any figure of its final answer that no tool result holds",
+        "`hook answer-figures` sends the model back once to compute with sql any figure of its final answer that no tool result holds; " +
+        "`hook memory` writes the turn's question, final answer and the files the model wrote to the --db database's memory",
     )
-    .argument("<event>", "which hook: answer-figures")
+    .argument("<event>", "which hook: answer-figures | memory")
     // Accepted and ignored: a hook entry an earlier install wrote may still
-    // pass them (the platform flags among them, which the removed memory
-    // hook carried), and the event it names now exits quietly (hookCmd).
+    // pass them, and the event it names now exits quietly (hookCmd).
     .addOption(new Option("--chunk <i>").hideHelp())
     .addOption(new Option("--chunks <n>").hideHelp())
-    .addOption(new Option("--rows-file <path>").hideHelp())
-    .option("--server <name>", "answer-figures: the server this install's Stop entry belongs to"),
+    .option("--server <name>", "answer-figures, memory: the server this install's Stop entry belongs to")
+    .option("--rows-file <path>", "(internal) memory-send: the rows the memory hook left to send"),
 ).action(async (event: string, opts: HookCmdOptions & HostedFlags) => {
+  // Only memory talks to the platform; the other hooks read the transcript
+  // alone and must not fail on a flag they have no use for. A platform it
+  // cannot name (no key, say) costs the turn its memory, never the stop.
+  if (event === HOOK_MEMORY || event === HOOK_MEMORY_SEND) {
+    try {
+      applyHosted(opts, resolveRoot());
+    } catch (err) {
+      console.error(`code-context: memory not written: ${(err as Error).message}`);
+      return;
+    }
+  }
   await hookCmd(event, opts);
 });
 

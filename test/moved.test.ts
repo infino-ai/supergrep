@@ -23,12 +23,10 @@ process.env.CX_NO_EMBED = "1";
 const {
   DATA_SERVER_PACKAGE,
   MOVED_DATABASE_ARGUMENT,
-  MOVED_MEMORY_HOOK,
   MOVED_SETTINGS,
   MOVED_TOOLS,
   checkRemovedSettings,
   movedSettingsSet,
-  removedHookNote,
   removedNote,
   removedRefusal,
 } = await import("../src/core/moved.js");
@@ -51,12 +49,16 @@ afterEach(() => {
 describe("the table of what moved", () => {
   it("stops a server for a setting that chose what it served, and only notes one that added to the code index", () => {
     expect(MOVED_SETTINGS.filter((s) => s.startup === "refuse").map((s) => s.name)).toEqual(["CX_TABLE", "CX_LOCAL_DB", "CX_ACCOUNT_DATA", "CX_PLAYBOOK"]);
-    expect(NOTED.map((s) => s.name)).toEqual(["CX_READ_ONLY", "CX_WEB_FETCH", "CX_CARD_TIER", "CX_MEMORY", "CX_STARTUP_CACHE_SECS"]);
+    expect(NOTED.map((s) => s.name)).toEqual(["CX_READ_ONLY", "CX_WEB_FETCH", "CX_CARD_TIER", "CX_STARTUP_CACHE_SECS"]);
   });
 
-  it("has no replacement for memory, the playbook, the card tier and the startup cache", () => {
-    expect(MOVED_SETTINGS.filter((s) => s.replacement === null).map((s) => s.name)).toEqual(["CX_CARD_TIER", "CX_MEMORY", "CX_PLAYBOOK", "CX_STARTUP_CACHE_SECS"]);
-    expect(MOVED_MEMORY_HOOK.replacement).toBeNull();
+  it("has no replacement for the playbook, the card tier and the startup cache, and leaves memory out", () => {
+    expect(MOVED_SETTINGS.filter((s) => s.replacement === null).map((s) => s.name)).toEqual(["CX_CARD_TIER", "CX_PLAYBOOK", "CX_STARTUP_CACHE_SECS"]);
+    // Memory stays: its setting is no removed one, and a start with it says nothing.
+    expect(MOVED_SETTINGS.map((s) => s.name)).not.toContain("CX_MEMORY");
+    const lines: string[] = [];
+    checkRemovedSettings({ CX_MEMORY: "1" }, (l) => lines.push(l));
+    expect(lines).toEqual([]);
     for (const moved of [...MOVED_SETTINGS, ...MOVED_TOOLS, MOVED_DATABASE_ARGUMENT]) {
       if (moved.replacement !== null) expect(moved.replacement, moved.name).toMatch(/INFINO_|infino_/);
     }
@@ -69,7 +71,7 @@ describe("the table of what moved", () => {
         .split("\n")
         .map((line) => line.replaceAll("`", "").trim()),
     );
-    for (const moved of [...MOVED_SETTINGS, ...MOVED_TOOLS, MOVED_DATABASE_ARGUMENT, MOVED_MEMORY_HOOK]) {
+    for (const moved of [...MOVED_SETTINGS, ...MOVED_TOOLS, MOVED_DATABASE_ARGUMENT]) {
       expect(rows, moved.name).toContain(`| ${moved.name} | ${moved.replacement ?? "removed, with no replacement"} |`);
     }
   });
@@ -78,9 +80,9 @@ describe("the table of what moved", () => {
 describe("a start held to the removed settings", () => {
   it("says nothing, and starts, when none is set", () => {
     const lines: string[] = [];
-    checkRemovedSettings({ CX_ROOT: "/repo", CX_INDEX_DIR: "/idx", CX_API_TOOLS: "1", CX_TABLE: "chunks", CX_MEMORY: " " }, (l) => lines.push(l));
+    checkRemovedSettings({ CX_ROOT: "/repo", CX_INDEX_DIR: "/idx", CX_API_TOOLS: "1", CX_TABLE: "chunks", CX_WEB_FETCH: " " }, (l) => lines.push(l));
     expect(lines).toEqual([]);
-    expect(movedSettingsSet({ CX_MEMORY: " " })).toEqual([]);
+    expect(movedSettingsSet({ CX_WEB_FETCH: " " })).toEqual([]);
   });
 
   it.each(REFUSED)("refuses $name in one paragraph naming it and what replaces it", (setting) => {
@@ -113,12 +115,6 @@ describe("a start held to the removed settings", () => {
     const env = Object.fromEntries(ENV_SETTINGS.map((s) => [s.name, "1"]));
     expect(() => checkRemovedSettings(env, (l) => lines.push(l))).toThrow(/will not start with CX_LOCAL_DB, CX_ACCOUNT_DATA, CX_PLAYBOOK set\..*Unset them/);
     expect(lines).toEqual([]);
-  });
-
-  it("says the memory hook an earlier install wrote was removed, and how to take its entry out", () => {
-    expect(removedHookNote()).toContain("cx hook memory");
-    expect(removedHookNote()).toContain("It has no replacement.");
-    expect(removedHookNote()).toContain("cx install");
   });
 });
 
@@ -164,6 +160,15 @@ describe("the server", () => {
     it.each(NOTED)("starts as code search with $name set, saying so in one line", async (setting) => {
       process.env[setting.name] = setting.name === "CX_CARD_TIER" ? "lean" : "1";
       expect(await started(platform())).toEqual({ notes: [removedNote(setting)], tools: ["find", "read", "search", "sql"] });
+    });
+
+    it("starts with CX_MEMORY set and says nothing of it: memory stays", async () => {
+      process.env.CX_MEMORY = "1";
+      try {
+        expect(await started(platform())).toEqual({ notes: [], tools: ["find", "read", "search", "sql"] });
+      } finally {
+        delete process.env.CX_MEMORY;
+      }
     });
 
     it("treats --read-only, which the HTTP transport still passes, as CX_READ_ONLY", async () => {

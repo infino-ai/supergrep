@@ -312,14 +312,16 @@ export function databaseOverride(env: NodeJS.ProcessEnv = process.env): string |
 /** Whether this checkout leaves the platform database alone
  * (CX_PLATFORM_READ_ONLY): the local index is built and synced as always,
  * and nothing is loaded into, or deleted from, the platform's chunks table,
- * which the MCP `search` tool still reads; and no database is registered.
+ * which the MCP `search` tool still reads; no database is registered; and the
+ * memory hooks write nothing.
  *
  * Unset, it is on when CX_DATABASE named the stored account's database, and
  * off otherwise (no platform, or a database `--db` named, where CX_DATABASE
  * is not read). A checkout naming a shared index - one repository's default
  * branch - reads it: with no local record of the platform table, its first
- * build would drop that table and load it again from this checkout's tree.
- * Whatever keeps the shared index current sets CX_PLATFORM_READ_ONLY=0. */
+ * build would drop that table and load it again from this checkout's tree,
+ * and its memory would be recalled by every other checkout. Whatever keeps
+ * the shared index current sets CX_PLATFORM_READ_ONLY=0. */
 export const PLATFORM_READ_ONLY_ENV = "CX_PLATFORM_READ_ONLY";
 export function platformReadOnly(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = (env[PLATFORM_READ_ONLY_ENV] ?? "").trim().toLowerCase();
@@ -334,6 +336,20 @@ export function platformReadOnly(env: NodeJS.ProcessEnv = process.env): boolean 
  * once - so the two stay in step. */
 export function autoSyncEnabled(): boolean {
   return !OFF_VALUES.includes((process.env.CX_AUTO_SYNC ?? "").toLowerCase());
+}
+
+/** The switch for memory (core/memory.ts), and the value `cx install` sets it
+ * to on the server entry it writes beside the memory hook. */
+export const MEMORY_ENV = "CX_MEMORY";
+export const MEMORY_ON = "1";
+
+/** Whether the MCP server recalls the database's memory beside the
+ * platform's searches (CX_MEMORY, default off). On only where `cx install`
+ * wrote the memory hook, so a server that never wrote memory never reads
+ * any: a database shared by several people never shows one person
+ * another's turns unless it was set up to. */
+export function memoryEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return ON_VALUES.includes((env[MEMORY_ENV] ?? "").toLowerCase());
 }
 
 /** Whether the MCP server offers the platform's citation pass as a tool the

@@ -661,40 +661,46 @@ describe("cx install: the Stop hooks", () => {
       return c.slice(c.indexOf(" hook "));
     });
 
-  it("writes the figures Stop hook beside a platform entry, and no memory hook or setting", async () => {
+  it("writes the figures and memory Stop hooks beside a platform entry, and tells the server to recall memory", async () => {
     await installCmd({ path: root, db: "https://host/db" }, VERSION);
     const entry = read(configIn(root)).mcpServers["code-context"];
-    expect(entry.env).toBeUndefined();
+    expect(entry.env).toEqual({ CX_MEMORY: "1" });
     const hooks = read(settingsIn(root)).hooks;
     // No hook on any tool's result, and none before a tool runs.
     expect(hooks.PostToolUse).toBeUndefined();
     expect(hooks.PreToolUse).toBeUndefined();
-    // One Stop hook, with no matcher: it sends the model back to compute
-    // with sql a figure of its final answer no tool result holds.
+    // Two Stop hooks, none with a matcher: one sends the model back to
+    // compute with sql a figure of its final answer no tool result holds,
+    // and memory's writes the turn to the database it names.
     const stop = hooks.Stop as Array<{ matcher?: string; hooks: Array<{ type: string; command: string }> }>;
-    expect(stop).toHaveLength(1);
-    expect(stop[0].matcher).toBeUndefined();
-    expect(stop[0].hooks).toHaveLength(1);
-    expect(stop[0].hooks[0].command.endsWith(" hook answer-figures --server code-context")).toBe(true);
-    // The same build the server entry runs, so the hook and the server
-    // cannot disagree about which cx they are.
-    expect(stop[0].hooks[0].command.startsWith(entry.command)).toBe(true);
+    expect(stop).toHaveLength(2);
+    for (const [i, tail] of [" hook answer-figures --server code-context", " hook memory --server code-context --db https://host/db"].entries()) {
+      expect(stop[i].matcher).toBeUndefined();
+      expect(stop[i].hooks).toHaveLength(1);
+      expect(stop[i].hooks[0].command.endsWith(tail)).toBe(true);
+      // The same build the server entry runs, so the hook and the server
+      // cannot disagree about which cx they are.
+      expect(stop[i].hooks[0].command.startsWith(entry.command)).toBe(true);
+    }
   });
 
-  it("takes out the memory Stop hook an earlier version wrote, and no other server's", async () => {
-    mkdirSync(join(root, ".claude"), { recursive: true });
-    const earlier = (event: string, server: string) => ({ hooks: [{ type: "command", command: `npx -y @infino-ai/code-context@0.6.0 hook ${event} --server ${server} --db https://host/${server}` }] });
-    writeFileSync(settingsIn(root), JSON.stringify({ hooks: { Stop: [earlier("memory", "code-context"), earlier("memory", "staging")] } }));
-    await installCmd({ path: root, db: "https://host/db" }, VERSION);
-    expect(stopTails()).toEqual([" hook memory --server staging --db https://host/staging", " hook answer-figures --server code-context"]);
+  it("points the memory hook at the database a flagless install resolved from the stored account", () => {
+    const [, memory] = answerHooks({ db: "https://host/acct-db", apiKeyFile: "/keys/infino" }, VERSION, "code-context").Stop;
+    expect(memory.matcher).toBeUndefined();
+    expect(memory.hooks[0].command.endsWith(" hook memory --server code-context --db https://host/acct-db --api-key-file /keys/infino")).toBe(true);
   });
 
-  it("keeps each server's Stop hook on an install or uninstall of another", async () => {
+  it("keeps each server's Stop hooks, the memory one naming its own database, on an install or uninstall of another", async () => {
     await installCmd({ path: root, db: "https://host/prod" }, VERSION);
     await installCmd({ path: root, name: "staging", db: "https://host/staging" }, VERSION);
-    expect(stopTails()).toEqual([" hook answer-figures --server code-context", " hook answer-figures --server staging"]);
+    expect(stopTails()).toEqual([
+      " hook answer-figures --server code-context",
+      " hook memory --server code-context --db https://host/prod",
+      " hook answer-figures --server staging",
+      " hook memory --server staging --db https://host/staging",
+    ]);
     await installCmd({ path: root, name: "staging", uninstall: true }, VERSION);
-    expect(stopTails()).toEqual([" hook answer-figures --server code-context"]);
+    expect(stopTails()).toEqual([" hook answer-figures --server code-context", " hook memory --server code-context --db https://host/prod"]);
   });
 
   it("takes out every hook an earlier version wrote for the answer tool, and gives another server its own figures hook", async () => {
@@ -720,7 +726,11 @@ describe("cx install: the Stop hooks", () => {
     // staging's answer entry is not this install's to take.
     expect(after.PostToolUse).toEqual([answerEntry("staging")]);
     expect(after.PreToolUse).toBeUndefined();
-    expect(stopTails()).toEqual([" hook answer-figures --server staging", " hook answer-figures --server code-context"]);
+    expect(stopTails()).toEqual([
+      " hook answer-figures --server staging",
+      " hook answer-figures --server code-context",
+      " hook memory --server code-context --db https://host/db",
+    ]);
   });
 
   it("replaces the Stop hooks an earlier version wrote, with or without a server name", async () => {
@@ -729,7 +739,7 @@ describe("cx install: the Stop hooks", () => {
     const named = (event: string) => ({ hooks: [{ type: "command", command: `npx -y code-context@0.5.1 hook ${event} --server code-context` }] });
     writeFileSync(settingsIn(root), JSON.stringify({ hooks: { Stop: [legacy("answer-stop"), legacy("answer-figures"), named("answer-stop")] } }));
     await installCmd({ path: root, db: "https://host/db" }, VERSION);
-    expect(stopTails()).toEqual([" hook answer-figures --server code-context"]);
+    expect(stopTails()).toEqual([" hook answer-figures --server code-context", " hook memory --server code-context --db https://host/db"]);
   });
 
   it("refuses a server name Claude Code would rewrite in its tools' names where hooks would be written", async () => {
@@ -900,8 +910,8 @@ describe("cx install: the Stop hooks, continued", () => {
     const after = read(settingsIn(root));
     expect(after.permissions).toEqual({ allow: ["Read"] });
     expect(after.hooks.PostToolUse).toEqual([{ matcher: "Bash", hooks: [{ type: "command", command: "echo theirs" }] }]);
-    // Their Stop hook stands beside ours.
-    expect(after.hooks.Stop).toHaveLength(2);
+    // Their Stop hook stands beside our two.
+    expect(after.hooks.Stop).toHaveLength(3);
     expect(after.hooks.Stop[0]).toEqual({ hooks: [{ type: "command", command: "echo stop" }] });
     await installCmd({ path: root, uninstall: true }, VERSION);
     const removed = read(settingsIn(root));

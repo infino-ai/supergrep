@@ -838,6 +838,27 @@ export class HostedDb {
     });
   }
 
+  /** `POST /v1/remember/{db}` with `{"data": [...]}`: rows for the database's
+   * memory, which the platform keeps in a store of its own under the
+   * database's root and lists in no table listing. Each row is `{kind,
+   * content, question?, path?, session_id?, created_at?}`; the platform
+   * creates the store on the first write and embeds `question` and `content`
+   * where the account embeds. */
+  async remember(rows: RowRecord[]): Promise<void> {
+    await this.postJson("remember", { data: rows }, true);
+  }
+
+  /** `POST /v1/recall/{db}`: the `k` memory rows nearest `query`, best first,
+   * each `{kind, question, content, path, session_id, created_at, score}`;
+   * none before anything was remembered. `kinds` keeps the recall to the
+   * rows of those kinds: the hook's own answers and files, never the
+   * playbook bullets a curator remembered for the platform's loop. */
+  async recall(query: string, k: number, kinds?: readonly string[]): Promise<RowRecord[]> {
+    const body: RowRecord = { query, k };
+    if (kinds?.length) body.kinds = [...kinds];
+    return this.rows(await this.postJson("recall", body, true), "recall");
+  }
+
   /** `POST /v1/delete/{db}?table=T&predicate=P` (no body): the mutation's
    * `{matched, n_tombstoned, n_not_found}`. */
   async deleteWhere(table: string, predicate: string): Promise<RowRecord> {

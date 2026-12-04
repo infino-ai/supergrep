@@ -164,9 +164,9 @@ export function withPlatform(entry: UsageEntry, source: { hosted?: HostedDb }): 
  * platform figures: the call that answered (captured with `callTelemetry`
  * the moment it resolved, before any other await, so a concurrent tool call
  * cannot have replaced the client's last call) and any made beside it
- * through a client of its own - the `sql` verdict, a graph expansion.
- * Several platform reads, one ledger line, so the charge shows them all.
- * Undefined calls are skipped. */
+ * through a client of its own - the `sql` verdict, a memory recall. Several
+ * platform reads, one ledger line, so the charge shows them all. Undefined
+ * calls are skipped. */
 export function withCalls(entry: UsageEntry, ...calls: Array<CallTelemetry | undefined>): UsageEntry {
   const sum = (a: number | undefined, b: number | undefined) => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0));
   for (const call of calls) {
@@ -182,6 +182,14 @@ export function withCalls(entry: UsageEntry, ...calls: Array<CallTelemetry | und
       ...(resultBytes !== undefined ? { resultBytes } : {}),
     };
   }
+  return entry;
+}
+
+/** `entry` with what a result's recalled memory (core/memory.ts) adds to
+ * the tokens the caller reads: the receipt, the session total and `cx usage`
+ * then count everything the model received. A no-op without memory. */
+export function withMemoryTokens(entry: UsageEntry, memory: unknown): UsageEntry {
+  if (memory) entry.returnedTokens += estTokens(jsonify(memory));
   return entry;
 }
 

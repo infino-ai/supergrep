@@ -421,6 +421,38 @@ describe("the chunks table with CX_API_TOOLS=1: the citation pass as a tool", ()
   });
 });
 
+describe("the chunks table with CX_MEMORY=1: memory recalled beside a search", () => {
+  let s: Started;
+  beforeAll(async () => {
+    process.env.CX_MEMORY = "1";
+    s = await start(
+      scriptPlatform({
+        list_tables: () => [200, [TABLE]],
+        table_card: () => [404, { error: "no card" }],
+        hybrid_search: () => [200, [CHUNK]],
+        graph_expand: () => NO_GRAPH,
+        recall: () => [200, [{ kind: "answer", question: "where is the body?", content: "In f, at src/a.ts.", path: null, session_id: "s1", created_at: 1, score: 0.9 }]],
+      }),
+      "cx-chunks-memory-",
+    );
+  });
+  afterAll(async () => {
+    delete process.env.CX_MEMORY;
+    await stop(s);
+  });
+
+  it("asks the platform for the memory nearest the query and carries it on the result; find asks nothing", async () => {
+    const r = await call(s, "search", { query: "body", k: 3 });
+    expect(r.ok, String(r.value)).toBe(true);
+    expect(r.ops).toContain("recall");
+    expect(s.sent.find((x) => x.op === "recall")?.body).toMatchObject({ query: "body" });
+    const memory = (r.value as { memory?: { hits: Array<Record<string, unknown>> } }).memory;
+    expect(memory?.hits[0]).toMatchObject({ kind: "answer", content: "In f, at src/a.ts." });
+    const found = await call(s, "find", { query: "body" });
+    expect(found.ops).toEqual([]);
+  });
+});
+
 describe("the chunks table with the platform answering 503 at spawn", () => {
   let s: Started;
   beforeAll(async () => {

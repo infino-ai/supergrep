@@ -66,7 +66,9 @@ import {
   autoSyncEnabled as autoSyncSetting,
   platformReadOnly,
   apiToolsEnabled,
+  memoryEnabled,
 } from "../core/config.js";
+import { MEMORY_RECALL_TIMEOUT_MS, recallMemory, type Recalled } from "../core/memory.js";
 import { checkRemovedSettings, removedTableRefusal } from "../core/moved.js";
 import { keyFilePath, readStoredAccount } from "../core/keystore.js";
 import { accountFeatures, createDatabase } from "../core/account-api.js";
@@ -185,6 +187,7 @@ import {
   searchEntry,
   sqlEntry,
   withCalls,
+  withMemoryTokens,
   formatReceipt,
   recordUsage,
 } from "../core/usage.js";
@@ -1254,10 +1257,24 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
    * a minute-long stall on a local query (see VERDICT_TIMEOUT_MS). */
   const verdictDb = hosted ? hostedDbFor(hosted, { ...hostedOptions, coldStartSecs: 0, timeoutMs: VERDICT_TIMEOUT_MS }) : null;
 
+  /** The client memory is recalled through (core/memory.ts), when memory is
+   * on (`memoryEnabled`): no cold-start retries and a short budget
+   * (`MEMORY_RECALL_TIMEOUT_MS`), like the verdict's, since a platform search
+   * answering in milliseconds must not wait seconds on it. */
+  const memoryDb =
+    hosted && agentApis && memoryEnabled() ? hostedDbFor(hosted, { ...hostedOptions, coldStartSecs: 0, timeoutMs: MEMORY_RECALL_TIMEOUT_MS }) : null;
+
+  /** The memory nearest a question, with the call it made for the ledger:
+   * started beside a platform call and awaited after it. Only the tools that
+   * already wait on the platform recall - the platform's searches -
+   * since a local tool never waits on it. */
+  const recallFor = (question: string): Promise<Recalled> =>
+    memoryDb ? recallMemory(memoryDb, question) : Promise.resolve({ block: null, call: null });
+
   /** `call`'s result with the telemetry of the platform call that answered
-   * it, read the moment it resolves: a tool that then waits on the graph
-   * must not read the client's last call afterwards, by when a concurrent
-   * tool call may have replaced it. */
+   * it, read the moment it resolves: a tool that then waits on a recall or a
+   * verdict must not read the client's last call afterwards, by when a
+   * concurrent tool call may have replaced it. */
   const answeredBy = <T>(call: Promise<T>, ctx: RepoCtx): Promise<{ value: T; own: CallTelemetry | undefined }> =>
     call.then((value) => ({ value, own: hostedTelemetry(ctx) }));
 
@@ -1851,7 +1868,10 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
             // the table records it; a table loaded some other way is read with
             // the platform's default for a bare column, as analyzerOf says.
             const hostedAnalyzer = analyzerOf(readPlatformManifest(ctx.dir) ?? { origin: "hosted" });
-            const { value: result, own } = await answeredBy(searchHosted(ctx.hosted, query, k, { lines, analyzer: hostedAnalyzer, question }), ctx);
+            const [{ value: result, own }, recalled] = await Promise.all([
+              answeredBy(searchHosted(ctx.hosted, query, k, { lines, analyzer: hostedAnalyzer, question }), ctx),
+              recallFor(query),
+            ]);
             // The hits seed the graph by their place: a chunk's path and
             // start line name its row.
             const graph = await connectAcrossGraph(
@@ -1866,8 +1886,8 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
               // without this a remote search's read tokens never reach the
               // ledger. Estimating them at a fixed rate per search would be a
               // made-up number standing in for one the response already
-              // carries. The graph's read rides on the same line.
-              const entry = withCalls(searchEntry(result, ctx.root), own, graph.call);
+              // carries. The recall's read rides on the same line.
+              const entry = withMemoryTokens(withCalls(searchEntry(result, ctx.root), own, callTelemetry(recalled.call), graph.call), recalled.block);
               recordUsage(ctx.dir, entry);
               usage = formatReceipt(entry, session);
             }
@@ -1875,6 +1895,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
               ...result,
               ...graph.section,
               index: "platform",
+              ...(recalled.block ? { memory: recalled.block } : {}),
               took_ms: Math.round((performance.now() - t0) * 1000) / 1000,
               ...(usage ? { usage } : {}),
             });

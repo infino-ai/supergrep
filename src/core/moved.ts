@@ -36,7 +36,9 @@ export interface RemovedSetting extends Moved {
 
 /** The removed settings. `CX_TABLE` is removed only where it names a table
  * that is not the code index; naming the code index's own table it stays,
- * and only the server can tell the two apart (`removedTableRefusal`). */
+ * and only the server can tell the two apart (`removedTableRefusal`).
+ * Memory is not among them: `CX_MEMORY`, the recall it turns on and the
+ * memory hook stay as they were. */
 export const MOVED_SETTINGS: readonly RemovedSetting[] = [
   {
     name: "CX_TABLE",
@@ -75,12 +77,6 @@ export const MOVED_SETTINGS: readonly RemovedSetting[] = [
     was: "the sql text folds in the code table's enriched card, or its lean one where it has no enriched card",
   },
   {
-    name: "CX_MEMORY",
-    replacement: null,
-    startup: "note",
-    was: "this server recalls no memory beside a search",
-  },
-  {
     name: "CX_PLAYBOOK",
     replacement: null,
     startup: "refuse",
@@ -114,10 +110,6 @@ export const MOVED_DATABASE_ARGUMENT: Moved = {
   name: "database",
   replacement: "the database argument of infino_find, infino_hybrid_search and infino_sql",
 };
-
-/** The removed Stop hook `cx install` wrote, which kept each turn in the
- * database's memory. */
-export const MOVED_MEMORY_HOOK: Moved = { name: "cx hook memory", replacement: null };
 
 /** Where a removed thing went, as a sentence. */
 function whereItWent(moved: Moved): string {
@@ -164,10 +156,4 @@ export function checkRemovedSettings(env: NodeJS.ProcessEnv = process.env, log: 
   const refused = set.filter((s) => s.startup === "refuse");
   if (refused.length > 0) throw new Error(removedRefusal(refused));
   for (const setting of set) log(removedNote(setting));
-}
-
-/** The one line a removed hook says when an entry an earlier install wrote
- * still runs it. */
-export function removedHookNote(): string {
-  return `code-context: the memory hook (${MOVED_MEMORY_HOOK.name}) was removed and wrote nothing. ${whereItWent(MOVED_MEMORY_HOOK)} Run \`cx install\` again to take its entry out.`;
 }
