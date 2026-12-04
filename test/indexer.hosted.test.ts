@@ -951,7 +951,10 @@ describe("a sync with a platform database", () => {
     writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
     const failing = fakePlatform([TABLE], "query_sql");
     await expect(syncRepo({ root, db, hosted: failing.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/query_sql: server returned 500/);
-    expect(failing.ops()).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
+    // A table with no record is given one, and the path's mark, before the
+    // chunks' delete.
+    expect(failing.ops()).toEqual(["list_tables", "create_table", "append", "create_table", "append", "append", "delete", "append", "query_sql", "query_sql"]);
+    expect(chunkOps(failing.calls)).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
     expect(readFileState(dir)!.files["src/small0.txt"]).toEqual(UNAPPLIED);
     const retry = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })) as SyncResult;
     expect(retry.action).toBe("synced");
@@ -1184,6 +1187,43 @@ describe("the platform's record of its table", () => {
     expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
   });
 
+  it("gives a table with no record its record and marks before a sync's first write, so another machine re-applies a sync that stopped", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    const original = textFile(0, SMALL_LINES, "smallmarker0");
+    await elsewhere(async (other) => {
+      await indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" });
+      // The table was loaded before the platform kept a record of it.
+      platform.forgetRecord();
+      writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
+      const failing = new HostedDb(TARGET, {
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+          return platform.fetch(input, init);
+        },
+      });
+      await expect(syncRepo({ root, db: other.db, hosted: failing, indexDirPath: other.dir, embedProvider: "platform" })).rejects.toThrow(/500/);
+    });
+    expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(0);
+    // The record was there before the delete, and marks the path.
+    expect(platform.record(RECORD_BUILD_TABLE)).toHaveLength(1);
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toContain("");
+
+    // This machine, unchanged, re-applies the path instead of recording it
+    // as applied over a table that lacks it.
+    writeFileSync(join(root, "src", "small0.txt"), original);
+    const outcome = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })) as SyncResult;
+    expect(outcome.action).toBe("synced");
+    expect(outcome.filesChanged).toBe(1);
+    expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(1);
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toEqual([readFileState(dir)!.files["src/small0.txt"].hash]);
+    // A build elsewhere finds nothing left to apply, and the table whole.
+    const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(stats.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+  });
+
   it("times a sync's platform writes through its record's, the marker and the last row", async () => {
     const platform = fakePlatform();
     await build(platform);
@@ -1213,7 +1253,8 @@ describe("the platform's record of its table", () => {
     };
     // The marker before the apply, the applied rows after it.
     await sync("changedmarker");
-    // A table with no record yet: the record written after the apply.
+    // A table with no record yet: the record and its marker written before
+    // the apply, the applied rows after it.
     platform.forgetRecord();
     await sync("changedagain");
   });

@@ -1599,14 +1599,17 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     const predicates = stalePredicates(touched);
     // The platform's record says these paths are being applied before the
     // table sees any of it, so a sync that stops partway is re-applied from
-    // any machine, not only this one.
+    // any machine, not only this one. A table with no record yet is given
+    // one first, of the state it holds before this diff.
     const recordMeter = newHostedMeter();
-    // The platform's time runs from its first write (the record's marker,
-    // when there is a record) through the record's last.
+    const recordManifest = platformManifest;
+    // The platform's time runs from its first write (the record, then its
+    // marker) through the record's last.
     const tPlatform = performance.now();
     const platformApply = hosted
       ? (async () => {
-          if (platformRecorded) await recordApplying(hosted, touched, recordMeter);
+          if (!platformRecorded && recordManifest) await writeRecord(hosted, platformTables, base, recordManifest, recordMeter);
+          await recordApplying(hosted, touched, recordMeter);
           return applyPlatformDiff(
             hosted,
             predicates,
@@ -1642,8 +1645,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
         platformCounts = await Promise.all([hosted.querySql(PLATFORM_COUNTS_SQL), hosted.querySql(PLATFORM_LANGUAGES_SQL)]);
         // The record last: until it says the paths are applied, the next
         // build or sync anywhere re-applies them.
-        if (platformRecorded) await recordApplied(hosted, reconciled, diff.next, recordMeter);
-        else await writeRecord(hosted, platformTables, diff.next, platformManifest, recordMeter);
+        await recordApplied(hosted, reconciled, diff.next, recordMeter);
         if (hostedStats) hostedStats = withMeter(hostedStats, recordMeter, tPlatform);
       }
     } catch (err) {
