@@ -706,7 +706,7 @@ async function loadPlatform(
   if (!opts.reloadPlatform && dim === undefined && tables.includes(TABLE)) {
     const record = await readRecord(hosted, tables);
     if (record && recordFits(record.manifest, platform, opts.analyzer)) {
-      const loadStats = await applyRecordDiff(indexDirPath, hosted, record.state, scanned, platform, meter, tLoad, onProgress);
+      const loadStats = await applyRecordDiff(indexDirPath, hosted, record.files, scanned, platform, meter, tLoad, onProgress);
       const counts = await Promise.all([hosted.querySql(PLATFORM_COUNTS_SQL), hosted.querySql(PLATFORM_LANGUAGES_SQL)]);
       // The recorded build's table, with this tree's counts and cap.
       const { truncatedFiles: _truncated, maxFiles: _cap, ...table } = record.manifest;
@@ -781,10 +781,17 @@ const NO_INDEXES: HostedIndexes = { fts: [] };
  * a hash, so a page is a few hundred kilobytes. */
 const RECORD_PAGE_ROWS = 5000;
 
+/** The record's files table, read back: the file state it records, and
+ * `held`, the paths it vouches carry their content's chunks in the table. */
+interface RecordFiles {
+  state: FileState;
+  held: Set<string>;
+}
+
 /** The platform's record, when both of its tables are there and it reads back
  * whole: the build's manifest and the file state it records. `undefined` when
  * there is none, or none this version can use. */
-async function readRecord(hosted: HostedDb, tables: string[]): Promise<{ manifest: Manifest; state: FileState } | undefined> {
+async function readRecord(hosted: HostedDb, tables: string[]): Promise<{ manifest: Manifest; files: RecordFiles } | undefined> {
   if (!tables.includes(RECORD_BUILD_TABLE) || !tables.includes(RECORD_FILES_TABLE)) return undefined;
   const build = await hosted.querySql(`SELECT manifest FROM ${RECORD_BUILD_TABLE}`);
   if (build.length !== 1) return undefined;
@@ -797,24 +804,26 @@ async function readRecord(hosted: HostedDb, tables: string[]): Promise<{ manifes
   if (manifest.version !== INDEX_FORMAT_VERSION || manifest.table !== TABLE || manifest.origin !== "hosted") return undefined;
   const total = Number((await hosted.querySql(`SELECT COUNT(*) AS n FROM ${RECORD_FILES_TABLE}`))[0]?.n ?? 0);
   const state = emptyFileState();
+  const hashes = new Map<string, Set<string>>();
   let read = 0;
   for (let offset = 0; offset < total; offset += RECORD_PAGE_ROWS) {
     const rows = await readRecordPage(hosted, offset);
-    foldRecordRows(state, rows);
+    foldRecordRows(state, hashes, rows);
     read += rows.length;
   }
-  return read === total ? { manifest, state } : undefined;
+  return read === total ? { manifest, files: { state, held: recordHeld(state, hashes) } } : undefined;
 }
 
-/** The file state the record holds, read page by page to its end: a sync
- * reads it whole to diff the platform's table against it, and a tree of up to
+/** The files the record holds, read page by page to its end: a sync reads it
+ * whole to diff the platform's table against it, and a tree of up to
  * RECORD_PAGE_ROWS files costs one read. */
-async function readRecordFiles(hosted: HostedDb): Promise<FileState> {
+async function readRecordFiles(hosted: HostedDb): Promise<RecordFiles> {
   const state = emptyFileState();
+  const hashes = new Map<string, Set<string>>();
   for (let offset = 0; ; offset += RECORD_PAGE_ROWS) {
     const rows = await readRecordPage(hosted, offset);
-    foldRecordRows(state, rows);
-    if (rows.length < RECORD_PAGE_ROWS) return state;
+    foldRecordRows(state, hashes, rows);
+    if (rows.length < RECORD_PAGE_ROWS) return { state, held: recordHeld(state, hashes) };
   }
 }
 
@@ -824,14 +833,39 @@ function readRecordPage(hosted: HostedDb, offset: number): Promise<RowRecord[]> 
 
 /** Record rows into `state`. A path can have two rows while a sync rewrites
  * it (see recordApplied): one marked unapplied wins, and two hashes that
- * disagree read as unapplied. */
-function foldRecordRows(state: FileState, rows: RowRecord[]): void {
+ * disagree read as unapplied. `hashes` keeps every content hash a path's rows
+ * name, those a mark hides from `state` included. */
+function foldRecordRows(state: FileState, hashes: Map<string, Set<string>>, rows: RowRecord[]): void {
   for (const row of rows) {
     const path = String(row.path);
     const hash = String(row.hash ?? "");
     const seen = state.files[path];
     state.files[path] = seen && seen.hash !== hash ? UNAPPLIED_ENTRY : { size: UNAPPLIED_ENTRY.size, mtimeMs: UNAPPLIED_ENTRY.mtimeMs, hash };
+    if (hash === UNAPPLIED_ENTRY.hash) continue;
+    const known = hashes.get(path);
+    if (known) known.add(hash);
+    else hashes.set(path, new Set([hash]));
   }
+}
+
+/** The paths the record vouches carry their content's chunks: canonical
+ * among every hash its rows name, and not marked unapplied. A marked path
+ * keeps the hash it had beside its mark, and may have carried that content
+ * when its sync stopped, so a later copy of it is not vouched for: canonical
+ * in `state` alone, that copy would read as holding chunks no table has. */
+function recordHeld(state: FileState, hashes: Map<string, Set<string>>): Set<string> {
+  const seenHashes = new Set<string>();
+  const held = new Set<string>();
+  for (const path of [...hashes.keys()].sort(shallowFirst)) {
+    let carries = false;
+    for (const hash of hashes.get(path)!) {
+      if (seenHashes.has(hash)) continue;
+      seenHashes.add(hash);
+      carries = true;
+    }
+    if (carries && state.files[path].hash !== UNAPPLIED_ENTRY.hash) held.add(path);
+  }
+  return held;
 }
 
 /** The paths whose rows in the platform's table this machine's `local` state
@@ -931,16 +965,16 @@ async function recordApplied(hosted: HostedDb, touched: string[], next: FileStat
 async function applyRecordDiff(
   indexDirPath: string,
   hosted: HostedDb,
-  recorded: FileState,
+  recorded: RecordFiles,
   scanned: Scanned,
   platform: boolean,
   meter: HostedMeter,
   tLoad: number,
   onProgress?: (done: number, total: number) => void,
 ): Promise<HostedLoadStats> {
-  const effective = effectiveDiff(recorded, scanned.fileState);
+  const effective = effectiveDiff(recorded.state, scanned.fileState, recorded.held);
   const touched = [...effective.added, ...effective.changed, ...effective.deleted];
-  const reconciled = recordPaths(recorded, scanned.fileState, touched);
+  const reconciled = recordPaths(recorded.state, scanned.fileState, touched);
   let chunksAdded = 0;
   if (touched.length > 0) {
     await recordApplying(hosted, touched, meter);
@@ -1522,15 +1556,14 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   // partway, may have moved it since. A path the two disagree on is diffed
   // as unapplied, and re-applied to both tables.
   const recordedFiles = hosted && platformRecorded ? await readRecordFiles(hosted) : undefined;
-  const drift = recordedFiles ? recordDrift(prev, recordedFiles) : [];
+  const drift = recordedFiles ? recordDrift(prev, recordedFiles.state) : [];
   const base = drift.length > 0 ? markUnapplied(prev, drift) : prev;
   // The copies whose chunks both tables hold: canonical in this machine's
-  // state and in the record alike. Taken before the marks, which would
+  // state and vouched for by the record. Taken before the marks, which would
   // promote an unchanged copy of a marked path that neither table holds.
   const held = canonicalPaths(prev.files);
   if (recordedFiles) {
-    const recordedCanonical = canonicalPaths(recordedFiles.files);
-    for (const path of held) if (!recordedCanonical.has(path)) held.delete(path);
+    for (const path of held) if (!recordedFiles.held.has(path)) held.delete(path);
   }
 
   // Sweep crash leftovers on every sync, INCLUDING ones about to no-op: on an

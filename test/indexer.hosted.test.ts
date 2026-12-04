@@ -1384,6 +1384,63 @@ describe("the platform's record of its table", () => {
     expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
   });
 
+  describe("after a sync that stopped while moving the carrier of a duplicated content", () => {
+    // a.txt carries X, b.txt and z.txt are copies; c.txt carries W, y.txt is
+    // its copy. The sync moves a.txt to Y and promotes b.txt, and stops after
+    // the platform dropped X's chunks: a.txt and b.txt are marked, and the
+    // record's rows for them still name X.
+    const failedSync = async (platform: ReturnType<typeof fakePlatform>) => {
+      for (const name of ["a.txt", "b.txt", "z.txt"]) writeFileSync(join(root, name), "content X\n");
+      for (const name of ["c.txt", "y.txt"]) writeFileSync(join(root, name), "content W\n");
+      await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      writeFileSync(join(root, "a.txt"), "content Y\n");
+      const failing = new HostedDb(TARGET, {
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+          return platform.fetch(input, init);
+        },
+      });
+      await expect(syncRepo({ root, db, hosted: failing, indexDirPath: dir, embedProvider: "platform" })).rejects.toThrow(/500/);
+      expect(platform.rows().map((r) => r.path)).toEqual(["c.txt"]);
+      expect(
+        platform
+          .record()!
+          .filter((r) => r.hash === "")
+          .map((r) => r.path)
+          .sort(),
+      ).toEqual(["a.txt", "b.txt"]);
+      // The promoted copy goes too: z.txt, which no table ever gave X's
+      // chunks, is the copy left.
+      unlinkSync(join(root, "b.txt"));
+    };
+
+    it("a build elsewhere gives the copy left the content", async () => {
+      const platform = fakePlatform();
+      await failedSync(platform);
+      const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      // a.txt and z.txt applied, b.txt deleted; W's copy is left alone.
+      expect(stats.hosted!.fromRecord).toEqual({ files: 3, chunks: 2 });
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "c.txt", "z.txt"]);
+      expect(platform.record()!.some((r) => r.hash === "")).toBe(false);
+      const again = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      expect(again.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    });
+
+    it("the next sync here gives the copy left the content, in both tables", async () => {
+      const platform = fakePlatform();
+      await failedSync(platform);
+      const outcome = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })) as SyncResult;
+      expect(outcome.action).toBe("synced");
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "c.txt", "z.txt"]);
+      expect(localPaths(db)).toEqual(["a.txt", "c.txt", "z.txt"]);
+      expect(platform.record()!.some((r) => r.hash === "")).toBe(false);
+      expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+      const fresh = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      expect(fresh.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    });
+  });
+
   it("records a duplicate a build elsewhere finds, without touching the chunks table", async () => {
     const platform = fakePlatform();
     await build(platform);
