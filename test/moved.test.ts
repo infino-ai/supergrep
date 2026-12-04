@@ -21,7 +21,6 @@ process.env.CX_NO_EMBED = "1";
 const {
   DATA_SERVER_PACKAGE,
   MOVED_DATABASE_ARGUMENT,
-  MOVED_MEMORY_HOOK,
   MOVED_SETTINGS,
   MOVED_TOOLS,
   movedNotice,
@@ -44,7 +43,7 @@ afterEach(() => {
 
 describe("the table of what moves", () => {
   it("names a replacement in the Infino MCP server, or says there is none", () => {
-    for (const moved of [...MOVED_SETTINGS, ...MOVED_TOOLS, MOVED_DATABASE_ARGUMENT, MOVED_MEMORY_HOOK]) {
+    for (const moved of [...MOVED_SETTINGS, ...MOVED_TOOLS, MOVED_DATABASE_ARGUMENT]) {
       const notice = movedNotice(moved);
       expect(notice).toContain(moved.name);
       if (moved.replacement === null) expect(notice).toContain("with no replacement");
@@ -57,10 +56,14 @@ describe("the table of what moves", () => {
     }
   });
 
-  it("has no replacement for memory, the playbook, the card tier and the startup cache", () => {
+  it("has no replacement for the playbook, the card tier and the startup cache, and leaves memory out", () => {
     const removed = MOVED_SETTINGS.filter((s) => s.replacement === null).map((s) => s.name);
-    expect(removed).toEqual(["CX_CARD_TIER", "CX_MEMORY", "CX_PLAYBOOK", "CX_STARTUP_CACHE_SECS"]);
-    expect(MOVED_MEMORY_HOOK.replacement).toBeNull();
+    expect(removed).toEqual(["CX_CARD_TIER", "CX_PLAYBOOK", "CX_STARTUP_CACHE_SECS"]);
+    // Memory stays: its setting is no moving one, and says nothing.
+    expect(MOVED_SETTINGS.map((s) => s.name)).not.toContain("CX_MEMORY");
+    const lines: string[] = [];
+    noteMovedSettings({ CX_MEMORY: "1" }, (l) => lines.push(l));
+    expect(lines).toEqual([]);
   });
 
   it("is the table docs/plugins.md shows", () => {
@@ -70,7 +73,7 @@ describe("the table of what moves", () => {
         .split("\n")
         .map((line) => line.replaceAll("`", "").trim()),
     );
-    for (const moved of [...MOVED_SETTINGS, ...MOVED_TOOLS, MOVED_DATABASE_ARGUMENT, MOVED_MEMORY_HOOK]) {
+    for (const moved of [...MOVED_SETTINGS, ...MOVED_TOOLS, MOVED_DATABASE_ARGUMENT]) {
       expect(rows, moved.name).toContain(`| ${moved.name} | ${moved.replacement ?? "removed, with no replacement"} |`);
     }
   });
@@ -81,7 +84,7 @@ describe("a notice per setting, once per process", () => {
     const lines: string[] = [];
     noteMovedSettings({ CX_ROOT: "/repo", CX_INDEX_DIR: "/idx", CX_API_TOOLS: "1", CX_TABLE: "chunks" }, (l) => lines.push(l));
     expect(lines).toEqual([]);
-    expect(movedSettingsSet({ CX_MEMORY: " " })).toEqual([]);
+    expect(movedSettingsSet({ CX_PLAYBOOK: " " })).toEqual([]);
   });
 
   it("says each setting that is set, and only the first time", () => {
@@ -103,9 +106,9 @@ describe("a notice per setting, once per process", () => {
 
   it("is keyed by what is named, so two things sharing a row are each said", () => {
     const lines: string[] = [];
-    noteMoved(MOVED_MEMORY_HOOK, "a", (l) => lines.push(l));
-    noteMoved(MOVED_MEMORY_HOOK, "b", (l) => lines.push(l));
-    noteMoved(MOVED_MEMORY_HOOK, "a", (l) => lines.push(l));
+    noteMoved(MOVED_DATABASE_ARGUMENT, "a", (l) => lines.push(l));
+    noteMoved(MOVED_DATABASE_ARGUMENT, "b", (l) => lines.push(l));
+    noteMoved(MOVED_DATABASE_ARGUMENT, "a", (l) => lines.push(l));
     expect(lines).toHaveLength(2);
   });
 });

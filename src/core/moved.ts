@@ -26,7 +26,8 @@ export interface Moved {
 
 /** The settings that are moving. `CX_TABLE` moves only where it names a
  * table that is not the code index; naming the code index's own table it
- * stays. */
+ * stays. Memory is not among them: `CX_MEMORY`, the recall it turns on and
+ * the memory hook stay as they are. */
 export const MOVED_SETTINGS: readonly Moved[] = [
   { name: "CX_TABLE", replacement: "INFINO_MCP_URI=https://<host>/<database> with INFINO_API_KEY, and INFINO_MCP_TABLE=<table>" },
   { name: "CX_LOCAL_DB", replacement: "INFINO_MCP_URI=<folder>, and INFINO_MCP_TABLE=<table> for the table a call reads by default" },
@@ -34,7 +35,6 @@ export const MOVED_SETTINGS: readonly Moved[] = [
   { name: "CX_READ_ONLY", replacement: "INFINO_MCP_READ_ONLY=1" },
   { name: "CX_WEB_FETCH", replacement: "INFINO_MCP_WEB_FETCH=1" },
   { name: "CX_CARD_TIER", replacement: null },
-  { name: "CX_MEMORY", replacement: null },
   { name: "CX_PLAYBOOK", replacement: null },
   { name: "CX_STARTUP_CACHE_SECS", replacement: null },
 ];
@@ -59,10 +59,6 @@ export const MOVED_DATABASE_ARGUMENT: Moved = {
   name: "database",
   replacement: "the database argument of infino_find, infino_hybrid_search and infino_sql",
 };
-
-/** The Stop hook `cx install` writes that keeps each turn in the database's
- * memory, with the recall `CX_MEMORY` turns on. */
-export const MOVED_MEMORY_HOOK: Moved = { name: "cx hook memory", replacement: null };
 
 /** What a notice says of one moving thing. `what` is how it is named to the
  * reader: a setting by its variable, a tool as a tool. */

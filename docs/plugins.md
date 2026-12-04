@@ -102,15 +102,14 @@ Settings:
 | `CX_READ_ONLY` | `INFINO_MCP_READ_ONLY=1` |
 | `CX_WEB_FETCH` | `INFINO_MCP_WEB_FETCH=1` |
 | `CX_CARD_TIER` | removed, with no replacement |
-| `CX_MEMORY` | removed, with no replacement |
 | `CX_PLAYBOOK` | removed, with no replacement |
 | `CX_STARTUP_CACHE_SECS` | removed, with no replacement |
-| `cx hook memory` | removed, with no replacement |
 
 `CX_TABLE` moves only where it names a table that is not the code index.
 `--read-only` and `--playbook` on `cx mcp` are `CX_READ_ONLY` and
-`CX_PLAYBOOK` as flags and go with them. `cx hook memory` is the Stop hook
-`cx install` writes beside a platform entry.
+`CX_PLAYBOOK` as flags and go with them. Memory is not moving: `CX_MEMORY`,
+the recall it turns on and the memory hook `cx install` writes stay as they
+are.
 
 Tools, and the one argument of the tools that stay:
 
