@@ -106,6 +106,12 @@ network.
 | `CX_LOCAL_DB` | unset | a folder holding an Infino database that another process writes (an agent's memory plugin, for example): the MCP server's `find`, `search`, `sql` and `read` run over its tables on this machine, with no account and no code index. `CX_TABLE` names the table a call reads when it names none; unset, `memory` when the database holds it, else its first table. A stored login is set aside; `--db` beside it is refused |
 | `CX_ACCOUNT_DATA` | `account` | how much of the account the server reaches: `account`, `database` or `table` (see [Building on SuperGrep](plugins.md)) |
 
+`CX_LOCAL_DB`, `CX_ACCOUNT_DATA` and `CX_TABLE` naming a table that is not
+the code index are moving to the Infino MCP server, and a future release
+removes them here: see
+[Moving to the Infino MCP server](plugins.md#moving-to-the-infino-mcp-server)
+for what replaces each.
+
 Every result carries a **usage receipt**: the tokens it returned, the files
 it spanned, and a running session total. For the platform tools the receipt
 names what the platform metered for the call, which the platform bills; your

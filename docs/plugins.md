@@ -78,6 +78,63 @@ Two tools depend on the data rather than on a switch:
 `CX_API_TOOLS=1` adds `table_card` and `validate` to any consumer with an
 account, and `cite` on the code index.
 
+## Moving to the Infino MCP server
+
+SuperGrep is going back to one job, code search. The tools over an account's
+data and over a local Infino database are served by the Infino MCP server,
+[`@infino-ai/mcp-server`](https://www.npmjs.com/package/@infino-ai/mcp-server),
+under `infino_`-prefixed names, and that is where they are maintained. A
+future release of this package removes them here. Until then everything on
+this page works as described, and a server, hook or tool call that uses one
+of the rows below says so once on stderr.
+
+`find`, `read`, `search` and `sql` over the code index stay, with or without
+an account, and so does `cite` under `CX_API_TOOLS`. To have code search and
+account data in one client, run the two servers side by side.
+
+Settings:
+
+| here | in the Infino MCP server |
+|---|---|
+| `CX_TABLE` | `INFINO_MCP_URI=https://<host>/<database>` with `INFINO_API_KEY`, and `INFINO_MCP_TABLE=<table>` |
+| `CX_LOCAL_DB` | `INFINO_MCP_URI=<folder>`, and `INFINO_MCP_TABLE=<table>` for the table a call reads by default |
+| `CX_ACCOUNT_DATA` | `INFINO_MCP_SCOPE` (`account`, `database` or `table`) |
+| `CX_READ_ONLY` | `INFINO_MCP_READ_ONLY=1` |
+| `CX_WEB_FETCH` | `INFINO_MCP_WEB_FETCH=1` |
+| `CX_CARD_TIER` | removed, with no replacement |
+| `CX_MEMORY` | removed, with no replacement |
+| `CX_PLAYBOOK` | removed, with no replacement |
+| `CX_STARTUP_CACHE_SECS` | removed, with no replacement |
+| `cx hook memory` | removed, with no replacement |
+
+`CX_TABLE` moves only where it names a table that is not the code index.
+`--read-only` and `--playbook` on `cx mcp` are `CX_READ_ONLY` and
+`CX_PLAYBOOK` as flags and go with them. `cx hook memory` is the Stop hook
+`cx install` writes beside a platform entry.
+
+Tools, and the one argument of the tools that stay:
+
+| here | in the Infino MCP server |
+|---|---|
+| `tables` | `infino_list_databases`, `infino_list_tables` and `infino_describe_table` |
+| `describe_columns` | `infino_describe_columns` |
+| `join_keys` | `infino_join_keys` |
+| `hydrate` | `infino_hydrate` (from a bucket or a prefix of the database's storage) |
+| `hydrate_status` | `infino_hydrate_status` |
+| `hydrate_cancel` | `infino_hydrate_cancel` |
+| `table_card` | `infino_table_card` (with `INFINO_MCP_API_TOOLS=1`) |
+| `validate` | `infino_validate` (with `INFINO_MCP_API_TOOLS=1`) |
+| `page` | `infino_page` |
+| `web_fetch` | `infino_web_fetch` (with `INFINO_MCP_WEB_FETCH=1`) |
+| `database` | the `database` argument of `infino_find`, `infino_hybrid_search` and `infino_sql` |
+
+The second server's entry in a client's config, for a database of an account:
+
+```json
+"infino": { "command": "npx", "args": ["-y", "@infino-ai/mcp-server"],
+  "env": { "INFINO_MCP_URI": "https://<host>/<database>", "INFINO_API_KEY": "<your key>" } }
+```
+
 ## What a plugin keeps to itself
 
 A plugin adds its own code on top only where it differs from these settings:

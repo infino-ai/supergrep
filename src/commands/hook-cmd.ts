@@ -32,6 +32,7 @@ import { accountFeatures } from "../core/account-api.js";
 import { hostedDbFor } from "../core/context.js";
 import type { HostedDb, HostedTarget } from "../core/hosted.js";
 import { MEMORY_KIND_ANSWER, MEMORY_KIND_FILE, type MemoryRow, rememberRows } from "../core/memory.js";
+import { MOVED_MEMORY_HOOK, noteMoved } from "../core/moved.js";
 import { walkAdmits } from "../core/walker.js";
 import { RETRIEVAL_TOOLS } from "../mcp/wording.js";
 
@@ -562,6 +563,8 @@ export async function hookCmd(event: string, opts: HookCmdOptions): Promise<void
   }
   const readFile = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : null);
   if (event === HOOK_MEMORY) {
+    // On stderr, which never blocks a stop: stdout stays empty as before.
+    noteMoved(MOVED_MEMORY_HOOK, "the memory hook (cx hook memory)");
     rememberTurn(input, readFile, opts.server);
     return;
   }

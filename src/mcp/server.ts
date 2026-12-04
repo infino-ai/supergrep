@@ -92,6 +92,7 @@ import {
   webFetchEnabled,
 } from "../core/config.js";
 import { StartupCache, startupCachePath, startupCacheSecs } from "../core/startup-cache.js";
+import { MOVED_DATABASE_ARGUMENT, MOVED_SETTINGS, noteMoved, noteMovedSettings, noteMovedTable, noteMovedTool } from "../core/moved.js";
 import { keyFilePath, readStoredAccount } from "../core/keystore.js";
 import { accountFeatures, createDatabase } from "../core/account-api.js";
 import { configuredPlaybook, withPlaybook } from "../core/playbook.js";
@@ -2144,6 +2145,10 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
   const readOnly = serveOptions.readOnly ?? readOnlyEnabled();
   const accountScope = serveOptions.accountData ?? accountDataScope();
   const hostFiles = serveOptions.hostFiles ?? true;
+  // The settings that are moving to the Infino MCP server, each said once
+  // on stderr (core/moved.ts); `--read-only` is CX_READ_ONLY as a flag.
+  noteMovedSettings();
+  if (serveOptions.readOnly) noteMoved(MOVED_SETTINGS.find((s) => s.name === "CX_READ_ONLY")!);
   // When the start-up stops waiting on the database's other tables: counted
   // from here, the server's start, as the client counts its own wait.
   const othersDeadline = Date.now() + (serveOptions.startupBudgetMs ?? STARTUP_BUDGET_MS);
@@ -2997,6 +3002,10 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
     }
   }
   startupCache?.save();
+  // A platform table that is not the code index is moving too; CX_TABLE
+  // naming the code index's own is not, and a local database's table goes
+  // with CX_LOCAL_DB, whose notice names its replacement.
+  if (NAMED_TABLE !== null && !local && mode.kind !== "chunks") noteMovedTable();
 
   // The cards of every described table as the platform's loop renders
   // them for its prompt - one call for all of them, the same layout,
@@ -3540,6 +3549,20 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
     },
   );
 
+  // A call to a tool that is moving says so once (core/moved.ts): every
+  // registration below goes through here.
+  type AnyHandler = (...args: unknown[]) => unknown;
+  const registerTool = server.registerTool.bind(server) as unknown as (name: string, config: unknown, handler: AnyHandler) => unknown;
+  (server as unknown as { registerTool: unknown }).registerTool = (name: string, config: unknown, handler: AnyHandler) =>
+    registerTool(name, config, (...args: unknown[]) => {
+      noteMovedTool(name);
+      return handler(...args);
+    });
+  /** The same for a call that names a database of the account. */
+  const noteDatabaseArgument = (database: string | undefined): void => {
+    if (database !== undefined) noteMoved(MOVED_DATABASE_ARGUMENT, "the database argument of find, search, sql and join_keys");
+  };
+
   // The columns a laid-out card maps rather than lists, whole, by name or
   // family prefix - the loop's own describe_columns, served by the platform
   // from the stored card, for the model outside the loop. Offered wherever
@@ -3686,6 +3709,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
           },
         },
         async (args) => batched("search", args, async ({ query, k, lines, path, question, database, table }) => {
+          noteDatabaseArgument(database);
           let ctx: RepoCtx;
           try {
             ctx = repoFor(database !== undefined ? undefined : path);
@@ -3953,6 +3977,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
         },
       },
       async (args) => batched("find", args, async ({ query, ignoreCase, defines, under, limit, context, chunks, skip, path, question, share, database, table }) => {
+        noteDatabaseArgument(database);
         let ctx: RepoCtx;
         try {
           ctx = repoFor(database !== undefined ? undefined : path);
@@ -4098,6 +4123,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
       },
     },
     async (args) => batched("sql", args, async ({ query: written, embed, question, path, database, table }) => {
+      noteDatabaseArgument(database);
       let ctx: RepoCtx;
       try {
         ctx = repoFor(database !== undefined ? undefined : path);
@@ -4430,6 +4456,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
         },
       },
       async ({ tables, database }: { tables: string[]; database?: string }) => {
+        noteDatabaseArgument(database);
         const through = database !== undefined ? data?.quick(database) : keysDb;
         if (!through) return noDataPlane("join_keys");
         try {
