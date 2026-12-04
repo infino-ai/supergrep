@@ -280,11 +280,6 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
           const held = record.get(from) ?? [];
           if (sql.includes("COUNT(*)")) return respond([{ n: held.length }]);
           const page = sql.match(/LIMIT (\d+) OFFSET (\d+)/);
-          // The marked paths alone: `SELECT DISTINCT path ... WHERE hash = ''`.
-          if (sql.includes("WHERE hash = ''")) {
-            const marked = [...new Set(held.filter((r) => r.hash === "").map((r) => String(r.path)))].sort().map((path) => ({ path }));
-            return respond(page ? marked.slice(Number(page[2]), Number(page[2]) + Number(page[1])) : marked);
-          }
           const sorted = [...held].sort((a, b) => `${a.path}\0${a.hash}`.localeCompare(`${b.path}\0${b.hash}`));
           return respond(page ? sorted.slice(Number(page[2]), Number(page[2]) + Number(page[1])) : sorted);
         }
@@ -775,7 +770,7 @@ describe("a sync with a platform database", () => {
     expect(remote.origin).toBe("hosted");
   });
 
-  it("no-ops on an unchanged tree with the listing, one read of the record's marks, and no write", async () => {
+  it("no-ops on an unchanged tree with the listing, one read of the record, and no write", async () => {
     const platform = fakePlatform();
     await build(platform);
     const beforeCalls = platform.calls.length;
@@ -1287,6 +1282,38 @@ describe("the platform's record of its table", () => {
     const stats = await elsewhere((other) => indexRepo({ ...opts(), db: other.db, indexDirPath: other.dir }));
     expect(stats.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
     expect(platform.rows().map((r) => r.path)).toEqual(["z.txt"]);
+  });
+
+  it("diffs a sync against the record another checkout's finished build left, not this machine's state", async () => {
+    const platform = fakePlatform();
+    const opts = () => ({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" as const });
+    writeFileSync(join(root, "a.txt"), "content X\n");
+    writeFileSync(join(root, "z.txt"), "content Y\n");
+    await indexRepo(opts());
+
+    // Another checkout, a.txt holding z.txt's content: its build moves that
+    // content to a.txt and drops z.txt's rows. Nothing is left marked.
+    writeFileSync(join(root, "a.txt"), "content Y\n");
+    const other = await elsewhere((o) => indexRepo({ ...opts(), db: o.db, indexDirPath: o.dir }));
+    expect(other.hosted!.fromRecord).toEqual({ files: 2, chunks: 1 });
+    expect(platform.rows().map((r) => r.path)).toEqual(["a.txt"]);
+    expect(platform.record()!.some((r) => r.hash === "")).toBe(false);
+
+    // This checkout changes only a.txt; its own state still has z.txt
+    // carrying Y, the record has a.txt carrying it.
+    writeFileSync(join(root, "a.txt"), "content Z\n");
+    const outcome = (await syncRepo(opts())) as SyncResult;
+    expect(outcome.action).toBe("synced");
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
+    expect(localPaths(db)).toEqual(["a.txt", "z.txt"]);
+    const state = readFileState(dir)!;
+    expect(recorded(platform)).toEqual({ "a.txt": state.files["a.txt"].hash, "z.txt": state.files["z.txt"].hash });
+
+    // Record and state agree again: the next sync and a build elsewhere find nothing to do.
+    expect((await syncRepo(opts())).action).toBe("noop");
+    const fresh = await elsewhere((o) => indexRepo({ ...opts(), db: o.db, indexDirPath: o.dir }));
+    expect(fresh.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
   });
 
   it("records a duplicate a build elsewhere finds, without touching the chunks table", async () => {

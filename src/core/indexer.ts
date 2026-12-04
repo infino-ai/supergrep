@@ -790,23 +790,59 @@ async function readRecord(hosted: HostedDb, tables: string[]): Promise<{ manifes
   }
   if (manifest.version !== INDEX_FORMAT_VERSION || manifest.table !== TABLE || manifest.origin !== "hosted") return undefined;
   const total = Number((await hosted.querySql(`SELECT COUNT(*) AS n FROM ${RECORD_FILES_TABLE}`))[0]?.n ?? 0);
-  // A path can have two rows while a sync rewrites it (see recordApplied):
-  // one marked unapplied wins, and two hashes that disagree read as unapplied.
   const state = emptyFileState();
   let read = 0;
   for (let offset = 0; offset < total; offset += RECORD_PAGE_ROWS) {
-    const rows = await hosted.querySql(
-      `SELECT path, hash FROM ${RECORD_FILES_TABLE} ORDER BY path, hash LIMIT ${RECORD_PAGE_ROWS} OFFSET ${offset}`,
-    );
-    for (const row of rows) {
-      const path = String(row.path);
-      const hash = String(row.hash ?? "");
-      const seen = state.files[path];
-      state.files[path] = seen && seen.hash !== hash ? UNAPPLIED_ENTRY : { size: UNAPPLIED_ENTRY.size, mtimeMs: UNAPPLIED_ENTRY.mtimeMs, hash };
-    }
+    const rows = await readRecordPage(hosted, offset);
+    foldRecordRows(state, rows);
     read += rows.length;
   }
   return read === total ? { manifest, state } : undefined;
+}
+
+/** The file state the record holds, read page by page to its end: a sync
+ * reads it whole to diff the platform's table against it, and a tree of up to
+ * RECORD_PAGE_ROWS files costs one read. */
+async function readRecordFiles(hosted: HostedDb): Promise<FileState> {
+  const state = emptyFileState();
+  for (let offset = 0; ; offset += RECORD_PAGE_ROWS) {
+    const rows = await readRecordPage(hosted, offset);
+    foldRecordRows(state, rows);
+    if (rows.length < RECORD_PAGE_ROWS) return state;
+  }
+}
+
+function readRecordPage(hosted: HostedDb, offset: number): Promise<RowRecord[]> {
+  return hosted.querySql(`SELECT path, hash FROM ${RECORD_FILES_TABLE} ORDER BY path, hash LIMIT ${RECORD_PAGE_ROWS} OFFSET ${offset}`);
+}
+
+/** Record rows into `state`. A path can have two rows while a sync rewrites
+ * it (see recordApplied): one marked unapplied wins, and two hashes that
+ * disagree read as unapplied. */
+function foldRecordRows(state: FileState, rows: RowRecord[]): void {
+  for (const row of rows) {
+    const path = String(row.path);
+    const hash = String(row.hash ?? "");
+    const seen = state.files[path];
+    state.files[path] = seen && seen.hash !== hash ? UNAPPLIED_ENTRY : { size: UNAPPLIED_ENTRY.size, mtimeMs: UNAPPLIED_ENTRY.mtimeMs, hash };
+  }
+}
+
+/** The paths whose rows in the platform's table this machine's `local` state
+ * cannot vouch for, because the record says otherwise: a hash the record
+ * holds differently (an unapplied mark included), a path only one of the two
+ * has, or a content the two carry under different copies. Another checkout's
+ * build or sync moves the record, and with it the table, without this
+ * machine's state seeing it; diffed as unapplied, each of these paths is
+ * re-applied from this tree. */
+function recordDrift(local: FileState, recorded: FileState): string[] {
+  const localCanonical = canonicalPaths(local.files);
+  const recordedCanonical = canonicalPaths(recorded.files);
+  const drift: string[] = [];
+  for (const path of new Set([...Object.keys(local.files), ...Object.keys(recorded.files)])) {
+    if (local.files[path]?.hash !== recorded.files[path]?.hash || localCanonical.has(path) !== recordedCanonical.has(path)) drift.push(path);
+  }
+  return drift;
 }
 
 /** Whether the recorded table is the one this build would create: the same
@@ -850,20 +886,6 @@ async function appendRecordRows(hosted: HostedDb, rows: Array<{ path: string; ha
  * re-applied by the next build or sync on any machine. */
 async function recordApplying(hosted: HostedDb, touched: string[], meter: HostedMeter): Promise<void> {
   await appendRecordRows(hosted, touched.map((path) => ({ path, hash: UNAPPLIED_ENTRY.hash })), meter);
-}
-
-/** The paths the record marks as being applied (recordApplying): a sync that
- * stopped partway, on this machine or another, left their rows unknown. Read
- * page by page; an untroubled record answers with one empty page. */
-async function recordPending(hosted: HostedDb): Promise<string[]> {
-  const paths: string[] = [];
-  for (let offset = 0; ; offset += RECORD_PAGE_ROWS) {
-    const rows = await hosted.querySql(
-      `SELECT DISTINCT path FROM ${RECORD_FILES_TABLE} WHERE hash = '' ORDER BY path LIMIT ${RECORD_PAGE_ROWS} OFFSET ${offset}`,
-    );
-    for (const row of rows) paths.push(String(row.path));
-    if (rows.length < RECORD_PAGE_ROWS) return paths;
-  }
 }
 
 /** After a diff reached the chunks table: each touched path's earlier row
@@ -1471,12 +1493,12 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   // Whether the platform keeps its record of the table; one loaded before it
   // did is given the whole record by this sync.
   const platformRecorded = platformTables.includes(RECORD_BUILD_TABLE) && platformTables.includes(RECORD_FILES_TABLE);
-  // A path the record marks as being applied was left by a sync that stopped
-  // partway, here or on another machine, so the platform's rows for it are
-  // unknown whatever this machine's own state says: it is diffed as
-  // unapplied, and re-applied to both tables.
-  const pending = hosted && platformRecorded ? await recordPending(hosted) : [];
-  const base = pending.length > 0 ? markUnapplied(prev, pending) : prev;
+  // The platform's table is diffed against its record, not against this
+  // machine's state: another checkout's build or sync, finished or stopped
+  // partway, may have moved it since. A path the two disagree on is diffed
+  // as unapplied, and re-applied to both tables.
+  const drift = hosted && platformRecorded ? recordDrift(prev, await readRecordFiles(hosted)) : [];
+  const base = drift.length > 0 ? markUnapplied(prev, drift) : prev;
 
   // Sweep crash leftovers on every sync, INCLUDING ones about to no-op: on an
   // unchanging repo the no-op path is the only code that ever runs again, and
