@@ -90,6 +90,9 @@ import {
   localDatabasePath,
   memoryEnabled,
   webFetchEnabled,
+  CONSOLE_URL,
+  DEFAULT_PLATFORM_URL,
+  PLATFORM_URL_ENV,
 } from "../core/config.js";
 import { StartupCache, startupCachePath, startupCacheSecs } from "../core/startup-cache.js";
 import { keyFilePath, readStoredAccount } from "../core/keystore.js";
@@ -113,27 +116,24 @@ export function outOfCreditSteps(): string {
   );
 }
 
-/** The platform a first sign-in asks for a free account, when the deployment
- * that installed this server named one (the plugin's MCP entry carries it).
- * Nothing in the source names a host: which platform a published client
- * signs people up to is a release decision (see `install`). */
-const PLATFORM_URL_ENV = "CX_PLATFORM_URL";
-
 /** What a server with no account says, in its instructions and on the calls
  * that need one: which tools are off, which are on, and the one command that
  * turns the rest on - run by the person, in a terminal. Said that way on
- * purpose. The step creates an account and agrees to file contents leaving
- * the machine, and the agent must never be the one who agrees (the rule is
+ * purpose. The step stores a key and agrees to file contents leaving the
+ * machine, and the agent must never be the one who agrees (the rule is
  * core/consent.ts's): so the model is told whose command it is and told not
- * to run it, and the command asks the person itself before it does anything.
- * No key is ever typed into a conversation. */
+ * to run it, and the command asks the person itself before anything is
+ * uploaded. No key is ever typed into a conversation. The platform is the
+ * one the deployment that installed this server named (the plugin's MCP
+ * entry carries it), else Infino Cloud. */
 export function noAccountSteps(): string {
-  const platform = process.env[PLATFORM_URL_ENV]?.trim() || "<the platform's URL>";
+  const platform = process.env[PLATFORM_URL_ENV]?.trim() || DEFAULT_PLATFORM_URL;
   return (
     "search is off on this server: this machine has no Infino account, or has not agreed to uploads. " +
     "find, sql and read run on the local index and need nothing. To turn search on, the person - not " +
-    `you - runs once, in a terminal: \`npx -y @infino-ai/code-context login --platform ${platform}\`. It asks ` +
-    "them first, creates a free account (no email, no card), stores its key on this machine, and every " +
+    `you - creates an API key in the Infino Cloud console at ${CONSOLE_URL}, saves it to a file, and runs once, ` +
+    `in a terminal: \`npx -y @infino-ai/code-context login --db ${platform} --api-key-file <that file>\`. It ` +
+    "checks the key, stores it on this machine, asks them before anything is uploaded, and every " +
     "directory they open after that has search too once the session restarts. Do not run that command " +
     "yourself, and never ask for or paste a key"
   );

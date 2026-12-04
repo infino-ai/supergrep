@@ -10,10 +10,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LoginError, baseUrlFrom, loginCmd } from "../src/commands/login-cmd.js";
-import { keyFilePath, readStoredAccount, readStoredKey, writeStoredKey } from "../src/core/keystore.js";
+import { keyFilePath, readStoredAccount, readStoredKey, writeStoredAccount, writeStoredKey } from "../src/core/keystore.js";
 
 const KEY = "inf_0123456789abcdef_deadbeefdeadbeefdeadbeefdeadbeef";
 const PLATFORM = "https://platform.example";
+/** Infino Cloud's endpoint: where a sign-in goes when nothing names another. */
+const CLOUD = "https://api.platform.infino.ws";
 
 let dir: string;
 
@@ -202,75 +204,77 @@ describe("cx login: agreeing to uploads", () => {
   });
 });
 
-describe("cx login --platform: a free account", () => {
-  /** A platform that grants a trial, recording what it was asked. */
-  const granting = () => {
-    const calls: Array<{ url: string; body: string }> = [];
-    const impl = (async (url: string | URL | Request, init?: RequestInit) => {
-      calls.push({ url: String(url), body: String(init?.body ?? "") });
-      return new Response(JSON.stringify({ api_key: KEY, database: "here", credit_cents: 500, console_url: "https://console.example" }), { status: 200 });
-    }) as unknown as typeof fetch;
-    return { impl, calls };
-  };
-
-  it("asks first - an account and the uploads in one question - then stores the key, agreed", async () => {
-    const { impl, calls } = granting();
-    const asked: string[] = [];
-    const result = await loginCmd(
-      { platform: PLATFORM },
-      { fetch: impl, consent: { interactive: true, ask: async (q) => (asked.push(q), "y") } },
-    );
-    expect(asked[0]).toMatch(/Create a free Infino account and upload the contents of the directories/);
-    expect(calls).toEqual([{ url: `${PLATFORM}/v1/trial`, body: expect.stringContaining('"database"') }]);
-    expect(result).toMatchObject({ action: "created", baseUrl: PLATFORM, databases: ["here"], uploadAgreed: true });
+describe("cx login: Infino Cloud is the default", () => {
+  it("signs in to Infino Cloud when no platform is named, and stores its console", async () => {
+    const { impl, calls } = withDatabases("notes");
+    const result = await loginCmd({}, { stdin: () => KEY, fetch: impl });
+    expect(calls).toEqual([{ url: `${CLOUD}/v1/databases`, auth: `Bearer ${KEY}` }]);
+    expect(result).toMatchObject({ action: "stored", baseUrl: CLOUD });
     expect(readStoredKey()).toBe(KEY);
-    expect(statSync(keyFilePath()).mode & 0o777).toBe(0o600);
-    expect(readStoredAccount()).toMatchObject({ baseUrl: PLATFORM, consoleUrl: "https://console.example" });
-    expect(readStoredAccount()?.uploadConsentAt).toBeDefined();
+    expect(readStoredAccount()).toMatchObject({ baseUrl: CLOUD, consoleUrl: "https://platform.infino.ws" });
   });
 
-  it("creates nothing on a no", async () => {
-    const { impl, calls } = granting();
-    const result = await loginCmd({ platform: PLATFORM }, { fetch: impl, consent: { interactive: true, ask: async () => "" } });
-    expect(result.action).toBe("declined");
-    expect(calls).toHaveLength(0);
-    expect(existsSync(keyFilePath())).toBe(false);
+  it("prints the endpoint it stored the key for, and never the key", async () => {
+    const { impl } = withDatabases();
+    await loginCmd({}, { stdin: () => KEY, fetch: impl });
+    const said = vi.mocked(console.log).mock.calls.map((c) => String(c[0])).join("\n");
+    expect(said).toContain(CLOUD);
+    expect(said).not.toContain(KEY);
   });
 
-  it("creates nothing with nobody at the terminal, and --yes does not stand in for them", async () => {
-    const { impl, calls } = granting();
-    await expect(loginCmd({ platform: PLATFORM, yes: true }, { fetch: impl, consent: { interactive: false } })).rejects.toThrow(/no terminal/);
-    expect(calls).toHaveLength(0);
-    expect(existsSync(keyFilePath())).toBe(false);
-  });
-
-  it("takes the platform from CX_PLATFORM_URL when the flag names none", async () => {
+  it("takes another platform from CX_PLATFORM_URL, and --db over that", async () => {
     process.env.CX_PLATFORM_URL = PLATFORM;
     try {
-      const { impl, calls } = granting();
-      await loginCmd({ platform: true }, { fetch: impl, consent: { interactive: true, ask: async () => "yes" } });
-      expect(calls[0]?.url).toBe(`${PLATFORM}/v1/trial`);
+      const { impl, calls } = withDatabases();
+      await loginCmd({}, { stdin: () => KEY, fetch: impl });
+      await loginCmd({ db: "https://other.example" }, { stdin: () => KEY, fetch: impl });
+      expect(calls.map((c) => c.url)).toEqual([`${PLATFORM}/v1/databases`, "https://other.example/v1/databases"]);
+      // A console is only known for Infino Cloud.
+      expect(readStoredAccount()?.consoleUrl).toBeUndefined();
     } finally {
       delete process.env.CX_PLATFORM_URL;
     }
   });
+});
 
-  it("refuses to make a second account for a machine that has one", async () => {
-    const { impl } = withDatabases();
-    await loginCmd({ db: PLATFORM, yes: true }, { stdin: () => KEY, fetch: impl });
-    const { impl: trial, calls } = granting();
-    await expect(loginCmd({ platform: "https://other.example" }, { fetch: trial, consent: { interactive: true, ask: async () => "y" } })).rejects.toThrow(
-      /already signed in/,
-    );
+describe("cx login --platform: no account is created from the command line", () => {
+  it("fails at once, contacting nothing, and says where a key comes from", async () => {
+    const { impl, calls } = withDatabases();
+    for (const platform of [PLATFORM, true] as const) {
+      await expect(loginCmd({ platform }, { stdin: () => KEY, fetch: impl })).rejects.toThrow(
+        /no-signup trial has ended.*https:\/\/platform\.infino\.ws.*cx login/,
+      );
+    }
     expect(calls).toHaveLength(0);
+    expect(existsSync(keyFilePath())).toBe(false);
+  });
+});
+
+describe("cx login: an account stored for a host that is no longer used", () => {
+  const OLD_KEY = "inf_old_key_for_the_old_host";
+
+  /** What an earlier version left behind: a key, and the host it was for. */
+  const storedFor = (baseUrl: string) => {
+    writeStoredKey(OLD_KEY);
+    writeStoredAccount({ baseUrl, storedAt: "2026-09-08T00:00:00.000Z", uploadConsentAt: "2026-09-08T00:00:00.000Z" });
+  };
+
+  it("signs in to Infino Cloud with the new key, sending the old one nowhere", async () => {
+    storedFor("https://api.supergrep.infino.ai");
+    const { impl, calls } = withDatabases();
+    const result = await loginCmd({}, { stdin: () => KEY, fetch: impl, consent: { interactive: false } });
+    expect(calls).toEqual([{ url: `${CLOUD}/v1/databases`, auth: `Bearer ${KEY}` }]);
+    expect(readStoredKey()).toBe(KEY);
+    expect(readStoredAccount()?.baseUrl).toBe(CLOUD);
+    // The agreement was given for the old host, so it is asked for again.
+    expect(result.uploadAgreed).toBe(false);
   });
 
-  it("says when a platform offers no trial, or this network has had one", async () => {
-    const consent = { interactive: true, ask: async () => "y" };
-    const { impl: none } = answering(501, JSON.stringify({ message: "no trial" }));
-    await expect(loginCmd({ platform: PLATFORM }, { fetch: none, consent })).rejects.toThrow(/does not offer free accounts/);
-    const { impl: had } = answering(409, JSON.stringify({ message: "already" }));
-    await expect(loginCmd({ platform: PLATFORM }, { fetch: had, consent })).rejects.toThrow(/already used its free trial/);
+  it("reads as not signed in until then, and --logout still removes the old key", async () => {
+    storedFor("https://api.supergrep.infino.ai");
+    expect((await loginCmd({ show: true })).baseUrl).toBeUndefined();
+    await expect(loginCmd({ yes: true }, { stdin: () => "" })).rejects.toThrow(/it has none/);
+    expect((await loginCmd({ logout: true })).action).toBe("logged-out");
     expect(existsSync(keyFilePath())).toBe(false);
   });
 });

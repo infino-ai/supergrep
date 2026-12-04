@@ -34,6 +34,17 @@ export const INDEX_DIR_NAME = ".infino";
  * HostedTarget - never logged or echoed. */
 export const API_KEY_ENV = "INFINO_API_KEY";
 
+/** Infino Cloud's endpoint: the platform `cx login` signs in to when nothing
+ * names another. */
+export const DEFAULT_PLATFORM_URL = "https://api.platform.infino.ws";
+
+/** The Infino Cloud console, where an account's API keys are created. */
+export const CONSOLE_URL = "https://platform.infino.ws";
+
+/** Environment override for the platform a sign-in goes to, for a shell or a
+ * deployment working against another one. */
+export const PLATFORM_URL_ENV = "CX_PLATFORM_URL";
+
 /** Default per-request timeout: the client's own default, so the two cannot
  * drift apart (the rationale lives with it). */
 export const DEFAULT_DB_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;

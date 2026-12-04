@@ -3,7 +3,7 @@
     "code-context": {
       "command": "npx",
       "args": ["-y", "@infino-ai/code-context@0.6.0", "mcp"],
-      "env": { "CX_PLATFORM_URL": "https://api.supergrep.infino.ai" },
+      "env": { "CX_PLATFORM_URL": "https://api.platform.infino.ws" },
       "alwaysLoad": true
     }
   }

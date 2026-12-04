@@ -171,14 +171,16 @@ describe("what a server with no account says", () => {
     expect(steps).toMatch(/search is off/);
     expect(steps).not.toMatch(/\bask\b(?! for or paste)/);
     expect(steps).toMatch(/find, sql and read run on the local index/);
-    expect(steps).toMatch(/npx -y @infino-ai\/code-context login --platform/);
+    expect(steps).toMatch(/API key in the Infino Cloud console at https:\/\/platform\.infino\.ws/);
+    expect(steps).toMatch(/npx -y @infino-ai\/code-context login --db https:\/\/api\.platform\.infino\.ws --api-key-file/);
+    expect(steps).not.toMatch(/--platform|free account/);
     expect(steps).toMatch(/the person - not you/);
     expect(steps).toMatch(/Do not run that command yourself/);
   });
 
   it("names the platform the deployment configured, and never a key", () => {
     process.env.CX_PLATFORM_URL = "https://deployed.example";
-    expect(noAccountSteps()).toContain("--platform https://deployed.example");
+    expect(noAccountSteps()).toContain("--db https://deployed.example");
     expect(noAccountSteps()).not.toMatch(/inf_/);
   });
 });
