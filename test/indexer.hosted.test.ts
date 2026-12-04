@@ -280,6 +280,11 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
           const held = record.get(from) ?? [];
           if (sql.includes("COUNT(*)")) return respond([{ n: held.length }]);
           const page = sql.match(/LIMIT (\d+) OFFSET (\d+)/);
+          // The marked paths alone: `SELECT DISTINCT path ... WHERE hash = ''`.
+          if (sql.includes("WHERE hash = ''")) {
+            const marked = [...new Set(held.filter((r) => r.hash === "").map((r) => String(r.path)))].sort().map((path) => ({ path }));
+            return respond(page ? marked.slice(Number(page[2]), Number(page[2]) + Number(page[1])) : marked);
+          }
           const sorted = [...held].sort((a, b) => `${a.path}\0${a.hash}`.localeCompare(`${b.path}\0${b.hash}`));
           return respond(page ? sorted.slice(Number(page[2]), Number(page[2]) + Number(page[1])) : sorted);
         }
@@ -770,13 +775,15 @@ describe("a sync with a platform database", () => {
     expect(remote.origin).toBe("hosted");
   });
 
-  it("no-ops on an unchanged tree with one readiness round trip and no write", async () => {
+  it("no-ops on an unchanged tree with the listing, one read of the record's marks, and no write", async () => {
     const platform = fakePlatform();
     await build(platform);
     const beforeCalls = platform.calls.length;
     const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
     expect(outcome.action).toBe("noop");
-    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables"]);
+    const calls = platform.calls.slice(beforeCalls);
+    expect(calls.map((c) => c.op)).toEqual(["list_tables", "query_sql"]);
+    expect(tableOf(calls[1])).toBe(RECORD_FILES_TABLE);
   });
 
   it("asks for a build when this machine has no record of the platform table", async () => {
@@ -1135,6 +1142,39 @@ describe("the platform's record of its table", () => {
     expect(stats.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
     expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(1);
     expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).not.toContain("");
+  });
+
+  it("lets an unchanged sync re-apply a path another machine's sync left marked", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    const original = textFile(0, SMALL_LINES, "smallmarker0");
+    // Another machine, with an index of its own, changes the file and its
+    // sync stops after the platform dropped the path's rows.
+    await elsewhere(async (other) => {
+      await indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" });
+      writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
+      const failing = new HostedDb(TARGET, {
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+          return platform.fetch(input, init);
+        },
+      });
+      await expect(syncRepo({ root, db: other.db, hosted: failing, indexDirPath: other.dir, embedProvider: "platform" })).rejects.toThrow(/500/);
+    });
+    expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(0);
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toContain("");
+
+    // This machine's tree and state match each other: only the record says
+    // the path is unapplied.
+    writeFileSync(join(root, "src", "small0.txt"), original);
+    const outcome = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })) as SyncResult;
+    expect(outcome.action).toBe("synced");
+    expect(outcome.filesChanged).toBe(1);
+    expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(1);
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toEqual([readFileState(dir)!.files["src/small0.txt"].hash]);
+    expect(localPaths(db)).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+    expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
   });
 
   it("follows a duplicate's own changes, so a copy that comes back is applied from the record", async () => {

@@ -852,6 +852,20 @@ async function recordApplying(hosted: HostedDb, touched: string[], meter: Hosted
   await appendRecordRows(hosted, touched.map((path) => ({ path, hash: UNAPPLIED_ENTRY.hash })), meter);
 }
 
+/** The paths the record marks as being applied (recordApplying): a sync that
+ * stopped partway, on this machine or another, left their rows unknown. Read
+ * page by page; an untroubled record answers with one empty page. */
+async function recordPending(hosted: HostedDb): Promise<string[]> {
+  const paths: string[] = [];
+  for (let offset = 0; ; offset += RECORD_PAGE_ROWS) {
+    const rows = await hosted.querySql(
+      `SELECT DISTINCT path FROM ${RECORD_FILES_TABLE} WHERE hash = '' ORDER BY path LIMIT ${RECORD_PAGE_ROWS} OFFSET ${offset}`,
+    );
+    for (const row of rows) paths.push(String(row.path));
+    if (rows.length < RECORD_PAGE_ROWS) return paths;
+  }
+}
+
 /** After a diff reached the chunks table: each touched path's earlier row
  * goes, its new one (none for a path that left the tree) is added, and only
  * then its unapplied marker goes. At every step in between, a path that
@@ -1448,6 +1462,16 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     }
   }
 
+  // Whether the platform keeps its record of the table; one loaded before it
+  // did is given the whole record by this sync.
+  const platformRecorded = platformTables.includes(RECORD_BUILD_TABLE) && platformTables.includes(RECORD_FILES_TABLE);
+  // A path the record marks as being applied was left by a sync that stopped
+  // partway, here or on another machine, so the platform's rows for it are
+  // unknown whatever this machine's own state says: it is diffed as
+  // unapplied, and re-applied to both tables.
+  const pending = hosted && platformRecorded ? await recordPending(hosted) : [];
+  const base = pending.length > 0 ? markUnapplied(prev, pending) : prev;
+
   // Sweep crash leftovers on every sync, INCLUDING ones about to no-op: on an
   // unchanging repo the no-op path is the only code that ever runs again, and
   // a crashed build's spill would otherwise sit in the index dir forever.
@@ -1464,7 +1488,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   // Content is re-read at chunk time rather than cached here: a branch switch
   // can change thousands of files, and holding every changed buffer is
   // exactly the whole-repo materialization this module avoids.
-  const diff = diffFiles(candidates, prev, (path) => {
+  const diff = diffFiles(candidates, base, (path) => {
     try {
       return readFileSync(join(root, path));
     } catch {
@@ -1475,14 +1499,11 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   // paths that carry chunks, which is one path per distinct content. Re-express
   // it over those, so a duplicate never costs a chunk and a promoted copy is
   // not mistaken for an unchanged one.
-  const effective = effectiveDiff(prev, diff.next);
-  // Whether the platform keeps its record of the table; one loaded before it
-  // did is given the whole record by this sync.
-  const platformRecorded = platformTables.includes(RECORD_BUILD_TABLE) && platformTables.includes(RECORD_FILES_TABLE);
+  const effective = effectiveDiff(base, diff.next);
   const touched = [...effective.added, ...effective.changed, ...effective.deleted];
   // The record's rows follow every file, duplicates included; only `touched`
   // moves chunks.
-  const reconciled = recordPaths(prev, diff.next, touched);
+  const reconciled = recordPaths(base, diff.next, touched);
 
   if (touched.length === 0) {
     if (hosted && platformManifest && !platformRecorded) {
@@ -1616,7 +1637,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
       // tree has moved meanwhile (a revert would otherwise read as
       // unchanged). The deletes make the re-apply idempotent.
       try {
-        writeFileState(indexDirPath, markUnapplied(prev, touched));
+        writeFileState(indexDirPath, markUnapplied(base, touched));
       } catch {
         /* the disk is the problem then; the error below says what failed */
       }
