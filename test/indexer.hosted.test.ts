@@ -160,6 +160,21 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
   let rows: Row[] = [];
   /** The record tables' rows, by table. */
   const record = new Map<string, Row[]>();
+  /** The record tables' columns, by table, as created: a read, write or
+   * delete naming another answers 400, as the platform's schema check does. */
+  const recordColumns = new Map<string, string[]>();
+  const missingColumn = (table: string, named: string[]): Response | undefined => {
+    const columns = recordColumns.get(table);
+    const missing = columns && named.find((n) => !columns.includes(n));
+    return !columns || missing === undefined
+      ? undefined
+      : new Response(JSON.stringify({ error: `Schema error: No field named ${missing}. Valid fields are ${columns.map((c) => `${table}.${c}`).join(", ")}.` }), { status: 400 });
+  };
+  /** The record columns a statement or predicate names, outside its quoted values. */
+  const namedColumns = (text: string): string[] => {
+    const bare = text.replace(/'(?:[^']|'')*'/g, "''");
+    return ["path", "hash", "writer", "manifest"].filter((c) => new RegExp(`\\b${c}\\b`).test(bare));
+  };
   let uploaded = "";
   const loads: Row[] = [];
 
@@ -205,14 +220,19 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
       case "create_table": {
         const name = (call.json as { table_name: string }).table_name;
         live.add(name);
-        if (RECORD_TABLES.includes(name)) record.set(name, []);
-        else rows = [];
+        if (RECORD_TABLES.includes(name)) {
+          record.set(name, []);
+          recordColumns.set(name, createBody(call).schema.map((c) => String(c.name)));
+        } else rows = [];
         return respond({}, true);
       }
       case "append": {
         const into = tableOf(call)!;
         if (RECORD_TABLES.includes(into)) {
-          record.get(into)!.push(...(call.json as { data: Row[] }).data);
+          const data = (call.json as { data: Row[] }).data;
+          const refused = missingColumn(into, [...new Set(data.flatMap((r) => Object.keys(r)))]);
+          if (refused) return refused;
+          record.get(into)!.push(...data);
           return respond({}, true);
         }
         const appended: Row[] = call.ipc
@@ -226,6 +246,8 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
         const gone = new Set([...predicate.matchAll(/'((?:[^']|'')*)'/g)].map((m) => m[1].replace(/''/g, "'")));
         const from = tableOf(call)!;
         if (RECORD_TABLES.includes(from)) {
+          const refused = missingColumn(from, namedColumns(predicate));
+          if (refused) return refused;
           // `(path IN (...)) AND hash <> ''`, or `... AND hash = ''`, which
           // `AND writer IN (...)` narrows to the marks of those writers.
           const unapplied = predicate.match(/AND hash = ''(?: AND writer IN \((.*)\))?$/);
@@ -271,8 +293,11 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
         }
         return respond({ job: `hydrate/${load.table}`, state: "pending" }, true);
       }
-      case "schema":
+      case "schema": {
+        const name = (call.json as { table_name?: string } | undefined)?.table_name ?? "";
+        if (recordColumns.has(name)) return respond(recordColumns.get(name)!.map((c) => ({ name: c, type: "large_utf8" })));
         return respond([...TEXT_COLUMNS, { name: "emb", type: "embedding", source: ["content"] }]);
+      }
       case "table_card":
         return new Response("no card yet", { status: 404 });
       case "vector_search":
@@ -281,6 +306,8 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
         const sql = (call.json as { query: string }).query;
         const from = tableOf(call)!;
         if (RECORD_TABLES.includes(from)) {
+          const refused = missingColumn(from, namedColumns(sql));
+          if (refused) return refused;
           const held = record.get(from) ?? [];
           if (sql.includes("COUNT(*)")) return respond([{ n: held.length }]);
           const page = sql.match(/LIMIT (\d+) OFFSET (\d+)/);
@@ -314,7 +341,14 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
       for (const name of RECORD_TABLES) {
         live.delete(name);
         record.delete(name);
+        recordColumns.delete(name);
       }
+    },
+    /** Turn the files table into the one an earlier version wrote: a path and
+     * a hash a row, with no writer column. */
+    olderRecord: () => {
+      recordColumns.set(RECORD_FILES_TABLE, ["path", "hash"]);
+      for (const row of record.get(RECORD_FILES_TABLE)!) delete row.writer;
     },
     /** The loads submitted, in order. */
     loads,
@@ -1164,6 +1198,55 @@ describe("the platform's record of its table", () => {
       expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
       expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
     }
+  });
+
+  it("is replaced by an ordinary build, without a warning, when an earlier version wrote its files table with no writer column", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const platform = fakePlatform();
+      await build(platform);
+      platform.olderRecord();
+
+      // A sync cannot read the record's marks, nor add its own: it asks for a build and writes nothing.
+      const before = platform.calls.length;
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/written by an earlier version/);
+      expect(platform.calls.slice(before).every((c) => ["list_tables", "query_sql", "schema"].includes(c.op))).toBe(true);
+
+      // An ordinary build reloads the table and writes the record this version reads.
+      const reloaded = await build(platform);
+      expect(reloaded.hostedError).toBeUndefined();
+      expect(reloaded.hosted!.fromRecord).toBeUndefined();
+      const files = platform.calls.filter((c) => c.op === "create_table" && tableOf(c) === RECORD_FILES_TABLE).map(createBody).at(-1)!;
+      expect(files.schema.map((c) => c.name)).toEqual(["path", "hash", "writer"]);
+      expect(platform.record()!.every((r) => r.writer === "")).toBe(true);
+      expect(warn.mock.calls.filter((c) => String(c[0]).includes("does not read as this index's record"))).toEqual([]);
+      expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+      const elsewhereStats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      expect(elsewhereStats.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("fails, and is not taken for an earlier version's, when a record with a writer column cannot be read", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    // The record's page read fails for another reason than its schema.
+    const flaky = new HostedDb(TARGET, {
+      fetch: async (input, init) => {
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { query?: string }) : undefined;
+        if (String(input).includes("/query_sql/") && body?.query?.includes(`FROM ${RECORD_FILES_TABLE} ORDER BY`)) return new Response("the platform declined", { status: 500 });
+        return platform.fetch(input, init);
+      },
+    });
+    const before = platform.calls.length;
+    await expect(syncRepo({ root, db, hosted: flaky, indexDirPath: dir, embedProvider: "platform" })).rejects.toThrow(/500/);
+    const rebuilt = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: flaky, indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(rebuilt.hostedError).toMatch(/500/);
+    // Neither replaced the record nor touched the table.
+    expect(platform.calls.slice(before).some((c) => c.op === "drop_table" || c.op === "create_table" || c.op === "delete")).toBe(false);
   });
 
   it("replaces a table under its names that is not its record, with a warning naming it, and its own record without one", async () => {

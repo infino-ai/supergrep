@@ -841,6 +841,7 @@ async function readRecord(hosted: HostedDb, tables: string[]): Promise<{ manifes
   let read = 0;
   for (let offset = 0; offset < total; offset += RECORD_PAGE_ROWS) {
     const rows = await readRecordPage(hosted, offset);
+    if (!rows) return undefined;
     foldRecordRows(state, hashes, marks, rows);
     read += rows.length;
   }
@@ -882,20 +883,33 @@ function recordedTableMoved(recorded: Manifest, local: Manifest): string | undef
 
 /** The files the record holds, read page by page to its end: a sync reads it
  * whole to diff the platform's table against it, and a tree of up to
- * RECORD_PAGE_ROWS files costs one read. */
-async function readRecordFiles(hosted: HostedDb): Promise<RecordFiles> {
+ * RECORD_PAGE_ROWS files costs one read. `undefined` for a files table an
+ * earlier version wrote (see readRecordPage). */
+async function readRecordFiles(hosted: HostedDb): Promise<RecordFiles | undefined> {
   const state = emptyFileState();
   const hashes = new Map<string, Set<string>>();
   const marks = new Map<string, string[]>();
   for (let offset = 0; ; offset += RECORD_PAGE_ROWS) {
     const rows = await readRecordPage(hosted, offset);
+    if (!rows) return undefined;
     foldRecordRows(state, hashes, marks, rows);
     if (rows.length < RECORD_PAGE_ROWS) return { state, held: recordHeld(state, hashes), marks };
   }
 }
 
-function readRecordPage(hosted: HostedDb, offset: number): Promise<RowRecord[]> {
-  return hosted.querySql(`SELECT path, hash, writer FROM ${RECORD_FILES_TABLE} ORDER BY path, hash, writer LIMIT ${RECORD_PAGE_ROWS} OFFSET ${offset}`);
+/** One page of the record's files, or `undefined` when its files table is one
+ * written before marks named their writer: it has no `writer` column, so this
+ * version can neither read its marks nor add its own, and a build replaces it.
+ * The table's schema is asked only when the read fails, so a current record
+ * costs no more; any other failure is thrown. */
+async function readRecordPage(hosted: HostedDb, offset: number): Promise<RowRecord[] | undefined> {
+  try {
+    return await hosted.querySql(`SELECT path, hash, writer FROM ${RECORD_FILES_TABLE} ORDER BY path, hash, writer LIMIT ${RECORD_PAGE_ROWS} OFFSET ${offset}`);
+  } catch (err) {
+    const fields = (await hosted.schema(RECORD_FILES_TABLE).catch(() => undefined)) as unknown;
+    if (Array.isArray(fields) && !fields.some((f) => (f as { name?: unknown } | null)?.name === "writer")) return undefined;
+    throw err;
+  }
 }
 
 /** Record rows into `state`. A path can have two rows while a sync rewrites
@@ -1707,6 +1721,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     if (platformRecorded) {
       const [recordedBuild, files] = await Promise.all([readRecordManifest(hosted), readRecordFiles(hosted)]);
       if (!recordedBuild) return rebuildRequired(`the platform's record of the ${TABLE} table has no build this version reads - a build reloads it`);
+      if (!files) return rebuildRequired(`the platform's record of the ${TABLE} table was written by an earlier version (its files table has no writer column) - a build reloads it`);
       const moved = recordedTableMoved(recordedBuild, platformManifest);
       if (moved) return rebuildRequired(`the platform table was rebuilt elsewhere with other settings (${moved}) - a build brings this index to it`);
       recordedFiles = files;
