@@ -933,10 +933,16 @@ async function applyRecordDiff(
   return { ...meter, loadWallMs: Math.round(performance.now() - tLoad), fromRecord: { files: touched.length, chunks: chunksAdded } };
 }
 
-/** `stats` with a second meter's calls added. */
-function withMeter(stats: HostedLoadStats, meter: HostedMeter): HostedLoadStats {
+/** `stats` with a second meter's calls added, timed from `tStart`, when the
+ * first of the platform writes they count began. */
+function withMeter(stats: HostedLoadStats, meter: HostedMeter, tStart: number): HostedLoadStats {
   const writeTokens = stats.writeTokens === undefined && meter.writeTokens === undefined ? undefined : (stats.writeTokens ?? 0) + (meter.writeTokens ?? 0);
-  return { ...stats, appendCalls: stats.appendCalls + meter.appendCalls, ...(writeTokens === undefined ? {} : { writeTokens }) };
+  return {
+    ...stats,
+    appendCalls: stats.appendCalls + meter.appendCalls,
+    ...(writeTokens === undefined ? {} : { writeTokens }),
+    loadWallMs: Math.round(performance.now() - tStart),
+  };
 }
 
 /** The truncation fields of a build's stats, as a manifest carries them. */
@@ -1595,6 +1601,9 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     // table sees any of it, so a sync that stops partway is re-applied from
     // any machine, not only this one.
     const recordMeter = newHostedMeter();
+    // The platform's time runs from its first write (the record's marker,
+    // when there is a record) through the record's last.
+    const tPlatform = performance.now();
     const platformApply = hosted
       ? (async () => {
           if (platformRecorded) await recordApplying(hosted, touched, recordMeter);
@@ -1635,7 +1644,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
         // build or sync anywhere re-applies them.
         if (platformRecorded) await recordApplied(hosted, reconciled, diff.next, recordMeter);
         else await writeRecord(hosted, platformTables, diff.next, platformManifest, recordMeter);
-        if (hostedStats) hostedStats = withMeter(hostedStats, recordMeter);
+        if (hostedStats) hostedStats = withMeter(hostedStats, recordMeter, tPlatform);
       }
     } catch (err) {
       // One or both tables may hold part of this diff. Mark every touched

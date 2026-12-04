@@ -1184,6 +1184,40 @@ describe("the platform's record of its table", () => {
     expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
   });
 
+  it("times a sync's platform writes through its record's, the marker and the last row", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    // Each write to the record takes RECORD_WRITE_MS, so the record alone
+    // takes longer than everything else the fake does.
+    const RECORD_WRITE_MS = 50;
+    let recordWrites = 0;
+    const slowRecord = new HostedDb(TARGET, {
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const op = url.pathname.split("/v1/")[1]?.split("/")[0];
+        const table = url.searchParams.get("table") ?? (typeof init?.body === "string" ? (JSON.parse(init.body) as { table_name?: string }).table_name : undefined);
+        if (["append", "delete", "create_table", "drop_table"].includes(op ?? "") && RECORD_TABLES.includes(table ?? "")) {
+          recordWrites++;
+          await new Promise((resolve) => setTimeout(resolve, RECORD_WRITE_MS));
+        }
+        return platform.fetch(input, init);
+      },
+    });
+    const sync = async (marker: string) => {
+      writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, marker));
+      recordWrites = 0;
+      const outcome = (await syncRepo({ root, db, hosted: slowRecord, indexDirPath: dir, embedProvider: "platform" })) as SyncResult;
+      expect(outcome.action).toBe("synced");
+      expect(recordWrites).toBeGreaterThan(1);
+      expect(outcome.hosted!.loadWallMs).toBeGreaterThanOrEqual(recordWrites * RECORD_WRITE_MS - recordWrites);
+    };
+    // The marker before the apply, the applied rows after it.
+    await sync("changedmarker");
+    // A table with no record yet: the record written after the apply.
+    platform.forgetRecord();
+    await sync("changedagain");
+  });
+
   it("follows a duplicate's own changes, so a copy that comes back is applied from the record", async () => {
     const platform = fakePlatform();
     const opts = () => ({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" as const });
