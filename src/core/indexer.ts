@@ -69,10 +69,11 @@ import {
   utimesSync,
   type WriteStream,
 } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { hostname } from "node:os";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { join, relative, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { IndexSpec, type Connection, type OptimizeOptions, type RowRecord } from "@infino-ai/infino";
 import { APPEND_BATCH, EMBED_BATCH, TABLE, DEFAULT_CAPS, DEFAULT_HOSTED_EMBED_PROVIDER, loadJobMinChunks, type IndexCaps, type EmbedProvider } from "./config.js";
@@ -728,7 +729,7 @@ async function loadPlatform(
   // a load that stops leaves a files table with no build row: a record no
   // sync or build trusts, never a table that reads as one loaded before the
   // platform kept a record.
-  await openRecord(hosted, tables, meter);
+  await openRecord(hosted, tables, meter, recordWriter(indexDirPath));
   if (tables.includes(TABLE)) {
     await hosted.dropTable(TABLE, true);
     meterHostedCall(meter, hosted);
@@ -763,7 +764,9 @@ async function loadPlatform(
  * own (a fresh CI runner, a new checkout) diffs its tree against the record
  * and applies only that diff to the table, instead of reloading the table.
  * A hash of "" marks a path a sync was applying when it stopped: its rows are
- * unknown, so the next build or sync re-applies it (UNAPPLIED_ENTRY). */
+ * unknown, so the next build or sync re-applies it (UNAPPLIED_ENTRY). Such a
+ * mark names its `writer` (recordWriter), so a sync clears its own marks and
+ * not those of another checkout's sync still under way. */
 export const RECORD_FILES_TABLE = "index_files";
 /** The record's other half: the platform manifest of the build that loaded
  * the chunks table (its analyzer and who fills its vectors), as one JSON row.
@@ -774,6 +777,7 @@ export const RECORD_BUILD_TABLE = "index_build";
 const RECORD_FILES_COLUMNS: JsonColumn[] = [
   { name: "path", type: "large_utf8" },
   { name: "hash", type: "large_utf8" },
+  { name: "writer", type: "large_utf8" },
 ];
 const RECORD_BUILD_COLUMNS: JsonColumn[] = [{ name: "manifest", type: "large_utf8" }];
 /** The record tables are read whole, by path: no index is declared. */
@@ -781,12 +785,46 @@ const NO_INDEXES: HostedIndexes = { fts: [] };
 /** Record rows per append request and per page read back. A row is a path and
  * a hash, so a page is a few hundred kilobytes. */
 const RECORD_PAGE_ROWS = 5000;
+/** A mark another checkout left is cleared by a later writer of its path only
+ * past this age: a younger one may be that checkout's sync still under way,
+ * which would delete the path's rows after the later writer appended them. */
+const STALE_MARK_MS = 24 * 60 * 60 * 1000;
 
-/** The record's files table, read back: the file state it records, and
- * `held`, the paths it vouches carry their content's chunks in the table. */
+/** Who writes a record mark, as its `writer` column says: this checkout, by
+ * its host and index directory, and when the run began. A checkout's runs are
+ * already kept from overlapping by its index lock, which is per host and index
+ * directory, so a mark of its own from an earlier run is one that ended; any
+ * other checkout's may still be in flight. */
+function recordWriter(indexDirPath: string): string {
+  const checkout = createHash("sha1").update(`${hostname()}\0${resolve(indexDirPath)}`).digest("hex").slice(0, 16);
+  return `${checkout}@${Date.now()}`;
+}
+
+/** The marks a writer clears beside its own once it has re-applied the
+ * marked paths: those its checkout left in an earlier run, those older than
+ * STALE_MARK_MS, and any whose writer this version does not read. Another
+ * checkout's young mark stays, so its path reads as unapplied until that
+ * checkout clears it or it ages out. */
+function clearableMarks(marks: Map<string, string[]>, writer: string): string[] {
+  const [checkout] = writer.split("@");
+  const clear = new Set([writer]);
+  for (const writers of marks.values()) {
+    for (const w of writers) {
+      const [other, at] = w.split("@");
+      const since = at === undefined || at === "" ? NaN : Number(at);
+      if (other === checkout || !Number.isFinite(since) || Date.now() - since > STALE_MARK_MS) clear.add(w);
+    }
+  }
+  return [...clear];
+}
+
+/** The record's files table, read back: the file state it records, `held`,
+ * the paths it vouches carry their content's chunks in the table, and
+ * `marks`, the writers of each marked path's marks. */
 interface RecordFiles {
   state: FileState;
   held: Set<string>;
+  marks: Map<string, string[]>;
 }
 
 /** The platform's record, when both of its tables are there and it reads back
@@ -799,13 +837,14 @@ async function readRecord(hosted: HostedDb, tables: string[]): Promise<{ manifes
   const total = Number((await hosted.querySql(`SELECT COUNT(*) AS n FROM ${RECORD_FILES_TABLE}`))[0]?.n ?? 0);
   const state = emptyFileState();
   const hashes = new Map<string, Set<string>>();
+  const marks = new Map<string, string[]>();
   let read = 0;
   for (let offset = 0; offset < total; offset += RECORD_PAGE_ROWS) {
     const rows = await readRecordPage(hosted, offset);
-    foldRecordRows(state, hashes, rows);
+    foldRecordRows(state, hashes, marks, rows);
     read += rows.length;
   }
-  return read === total ? { manifest, files: { state, held: recordHeld(state, hashes) } } : undefined;
+  return read === total ? { manifest, files: { state, held: recordHeld(state, hashes), marks } } : undefined;
 }
 
 /** The record's build row: the manifest of the build that loaded the chunks
@@ -844,28 +883,36 @@ function recordedTableMoved(recorded: Manifest, local: Manifest): string | undef
 async function readRecordFiles(hosted: HostedDb): Promise<RecordFiles> {
   const state = emptyFileState();
   const hashes = new Map<string, Set<string>>();
+  const marks = new Map<string, string[]>();
   for (let offset = 0; ; offset += RECORD_PAGE_ROWS) {
     const rows = await readRecordPage(hosted, offset);
-    foldRecordRows(state, hashes, rows);
-    if (rows.length < RECORD_PAGE_ROWS) return { state, held: recordHeld(state, hashes) };
+    foldRecordRows(state, hashes, marks, rows);
+    if (rows.length < RECORD_PAGE_ROWS) return { state, held: recordHeld(state, hashes), marks };
   }
 }
 
 function readRecordPage(hosted: HostedDb, offset: number): Promise<RowRecord[]> {
-  return hosted.querySql(`SELECT path, hash FROM ${RECORD_FILES_TABLE} ORDER BY path, hash LIMIT ${RECORD_PAGE_ROWS} OFFSET ${offset}`);
+  return hosted.querySql(`SELECT path, hash, writer FROM ${RECORD_FILES_TABLE} ORDER BY path, hash, writer LIMIT ${RECORD_PAGE_ROWS} OFFSET ${offset}`);
 }
 
 /** Record rows into `state`. A path can have two rows while a sync rewrites
  * it (see recordApplied): one marked unapplied wins, and two hashes that
  * disagree read as unapplied. `hashes` keeps every content hash a path's rows
- * name, those a mark hides from `state` included. */
-function foldRecordRows(state: FileState, hashes: Map<string, Set<string>>, rows: RowRecord[]): void {
+ * name, those a mark hides from `state` included, and `marks` the writer of
+ * every mark. */
+function foldRecordRows(state: FileState, hashes: Map<string, Set<string>>, marks: Map<string, string[]>, rows: RowRecord[]): void {
   for (const row of rows) {
     const path = String(row.path);
     const hash = String(row.hash ?? "");
     const seen = state.files[path];
     state.files[path] = seen && seen.hash !== hash ? UNAPPLIED_ENTRY : { size: UNAPPLIED_ENTRY.size, mtimeMs: UNAPPLIED_ENTRY.mtimeMs, hash };
-    if (hash === UNAPPLIED_ENTRY.hash) continue;
+    if (hash === UNAPPLIED_ENTRY.hash) {
+      const writers = marks.get(path);
+      const writer = String(row.writer ?? "");
+      if (writers) writers.push(writer);
+      else marks.set(path, [writer]);
+      continue;
+    }
     const known = hashes.get(path);
     if (known) known.add(hash);
     else hashes.set(path, new Set([hash]));
@@ -926,13 +973,29 @@ async function writeRecord(hosted: HostedDb, tables: string[], state: FileState,
 }
 
 /** The record's first half: the build row dropped and the files table
- * replaced by an empty one. Until closeRecord, the database holds a files
+ * replaced by one holding only the marks another checkout's sync may still
+ * be applying (see clearableMarks), which would otherwise outlive the reload
+ * and delete rows it loaded. Until closeRecord, the database holds a files
  * table with no build row, which says the record is unfinished. A table under
  * either name that does not read as this index's record is replaced all the
- * same, with a warning naming it: the names are this index's. */
-async function openRecord(hosted: HostedDb, tables: string[], meter: HostedMeter): Promise<void> {
-  for (const { table, why } of await strangeRecordTables(hosted, tables)) {
+ * same, with a warning naming it: the names are this index's. `writer` is
+ * the reload's own (recordWriter); without one, nothing is carried. */
+async function openRecord(hosted: HostedDb, tables: string[], meter: HostedMeter, writer?: string): Promise<void> {
+  const strange = await strangeRecordTables(hosted, tables);
+  for (const { table, why } of strange) {
     console.error(yellow(`! the platform database's ${table} table does not read as this index's record (${why}) - it is replaced by this index's record`));
+  }
+  let inFlight: Array<{ path: string; hash: string; writer: string }> = [];
+  if (writer && tables.includes(RECORD_FILES_TABLE) && !strange.some((s) => s.table === RECORD_FILES_TABLE)) {
+    // A files table this read cannot take (one with no writer column) has no
+    // mark this version could tell is in flight, and carries none.
+    const rows = (await hosted.querySql(`SELECT path, hash, writer FROM ${RECORD_FILES_TABLE} WHERE hash = ''`).catch(() => [] as RowRecord[])).filter(
+      (row) => String(row.hash ?? "") === UNAPPLIED_ENTRY.hash,
+    );
+    const marks = new Map<string, string[]>();
+    for (const row of rows) marks.set(String(row.path), [...(marks.get(String(row.path)) ?? []), String(row.writer ?? "")]);
+    const cleared = new Set(clearableMarks(marks, writer));
+    inFlight = rows.filter((row) => !cleared.has(String(row.writer ?? ""))).map((row) => ({ path: String(row.path), hash: UNAPPLIED_ENTRY.hash, writer: String(row.writer) }));
   }
   if (tables.includes(RECORD_BUILD_TABLE)) {
     await hosted.dropTable(RECORD_BUILD_TABLE, true);
@@ -944,6 +1007,7 @@ async function openRecord(hosted: HostedDb, tables: string[], meter: HostedMeter
   }
   await hosted.createTable(RECORD_FILES_TABLE, RECORD_FILES_COLUMNS, NO_INDEXES);
   meterHostedCall(meter, hosted);
+  await appendRecordRows(hosted, inFlight, meter);
 }
 
 /** The tables under the record's names, of those `tables` lists, whose rows
@@ -994,14 +1058,14 @@ function isRecordManifest(value: unknown): boolean {
 
 /** The record's second half: every file's row, then the build row last. */
 async function closeRecord(hosted: HostedDb, state: FileState, manifest: Manifest, meter: HostedMeter): Promise<void> {
-  await appendRecordRows(hosted, Object.entries(state.files).map(([path, entry]) => ({ path, hash: entry.hash })), meter);
+  await appendRecordRows(hosted, Object.entries(state.files).map(([path, entry]) => ({ path, hash: entry.hash, writer: "" })), meter);
   await hosted.createTable(RECORD_BUILD_TABLE, RECORD_BUILD_COLUMNS, NO_INDEXES);
   meterHostedCall(meter, hosted);
   await hosted.appendRows(RECORD_BUILD_TABLE, [{ manifest: JSON.stringify({ ...manifest, origin: "hosted" }) }]);
   meterHostedCall(meter, hosted);
 }
 
-async function appendRecordRows(hosted: HostedDb, rows: Array<{ path: string; hash: string }>, meter: HostedMeter): Promise<void> {
+async function appendRecordRows(hosted: HostedDb, rows: Array<{ path: string; hash: string; writer: string }>, meter: HostedMeter): Promise<void> {
   for (let i = 0; i < rows.length; i += RECORD_PAGE_ROWS) {
     await hosted.appendRows(RECORD_FILES_TABLE, rows.slice(i, i + RECORD_PAGE_ROWS));
     meterHostedCall(meter, hosted);
@@ -1009,26 +1073,30 @@ async function appendRecordRows(hosted: HostedDb, rows: Array<{ path: string; ha
 }
 
 /** Before a diff reaches the chunks table: its paths are recorded as being
- * applied, beside their current rows, so a diff that stops partway is
- * re-applied by the next build or sync on any machine. */
-async function recordApplying(hosted: HostedDb, touched: string[], meter: HostedMeter): Promise<void> {
-  await appendRecordRows(hosted, touched.map((path) => ({ path, hash: UNAPPLIED_ENTRY.hash })), meter);
+ * applied by `writer`, beside their current rows, so a diff that stops
+ * partway is re-applied by the next build or sync on any machine. */
+async function recordApplying(hosted: HostedDb, touched: string[], writer: string, meter: HostedMeter): Promise<void> {
+  await appendRecordRows(hosted, touched.map((path) => ({ path, hash: UNAPPLIED_ENTRY.hash, writer })), meter);
 }
 
 /** After a diff reached the chunks table: each touched path's earlier row
  * goes, its new one (none for a path that left the tree) is added, and only
- * then its unapplied marker goes. At every step in between, a path that
- * still has a marker reads as unapplied. */
-async function recordApplied(hosted: HostedDb, touched: string[], next: FileState, meter: HostedMeter): Promise<void> {
+ * then the marks of the writers in `clear` go (see clearableMarks). Another
+ * checkout's mark, still in flight, stays: its sync may yet delete the rows
+ * this one appended. At every step in between, a path that still has a mark
+ * reads as unapplied. */
+async function recordApplied(hosted: HostedDb, touched: string[], next: FileState, clear: string[], meter: HostedMeter): Promise<void> {
   const predicates = stalePredicates(touched);
   for (const predicate of predicates) {
     await hosted.deleteWhere(RECORD_FILES_TABLE, `(${predicate}) AND hash <> ''`);
     meterHostedCall(meter, hosted);
   }
   const present = touched.filter((path) => next.files[path] !== undefined);
-  await appendRecordRows(hosted, present.map((path) => ({ path, hash: next.files[path].hash })), meter);
+  await appendRecordRows(hosted, present.map((path) => ({ path, hash: next.files[path].hash, writer: "" })), meter);
+  if (clear.length === 0) return;
+  const writers = clear.map((w) => `'${w.replace(/'/g, "''")}'`).join(",");
   for (const predicate of predicates) {
-    await hosted.deleteWhere(RECORD_FILES_TABLE, `(${predicate}) AND hash = ''`);
+    await hosted.deleteWhere(RECORD_FILES_TABLE, `(${predicate}) AND hash = '' AND writer IN (${writers})`);
     meterHostedCall(meter, hosted);
   }
 }
@@ -1050,9 +1118,10 @@ async function applyRecordDiff(
   const effective = effectiveDiff(recorded.state, scanned.fileState, recorded.held);
   const touched = [...effective.added, ...effective.changed, ...effective.deleted];
   const reconciled = recordPaths(recorded.state, scanned.fileState, touched);
+  const writer = recordWriter(indexDirPath);
   let chunksAdded = 0;
   if (touched.length > 0) {
-    await recordApplying(hosted, touched, meter);
+    await recordApplying(hosted, touched, writer, meter);
     const fresh = new Set([...effective.added, ...effective.changed]);
     const subset = newSpill(indexDirPath);
     try {
@@ -1078,7 +1147,8 @@ async function applyRecordDiff(
     }
   }
   // Every file's row, duplicates' too, though only `touched` moved chunks.
-  if (reconciled.length > 0) await recordApplied(hosted, reconciled, scanned.fileState, meter);
+  const clear = touched.length > 0 ? clearableMarks(recorded.marks, writer) : [];
+  if (reconciled.length > 0) await recordApplied(hosted, reconciled, scanned.fileState, clear, meter);
   return { ...meter, loadWallMs: Math.round(performance.now() - tLoad), fromRecord: { files: touched.length, chunks: chunksAdded } };
 }
 
@@ -1697,7 +1767,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
       const tRecord = performance.now();
       const meter = newHostedMeter();
       if (!platformRecorded) await writeRecord(hosted, platformTables, diff.next, platformManifest, meter);
-      else await recordApplied(hosted, reconciled, diff.next, meter);
+      else await recordApplied(hosted, reconciled, diff.next, [], meter);
       recordStats = { ...meter, loadWallMs: Math.round(performance.now() - tRecord) };
     }
     writeFileState(indexDirPath, diff.next); // refresh stat fingerprints
@@ -1781,13 +1851,14 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     // one first, of the state it holds before this diff.
     const recordMeter = newHostedMeter();
     const recordManifest = platformManifest;
+    const writer = recordWriter(indexDirPath);
     // The platform's time runs from its first write (the record, then its
     // marker) through the record's last.
     const tPlatform = performance.now();
     const platformApply = hosted
       ? (async () => {
           if (!platformRecorded && recordManifest) await writeRecord(hosted, platformTables, base, recordManifest, recordMeter);
-          await recordApplying(hosted, touched, recordMeter);
+          await recordApplying(hosted, touched, writer, recordMeter);
           return applyPlatformDiff(
             hosted,
             predicates,
@@ -1823,7 +1894,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
         platformCounts = await Promise.all([hosted.querySql(PLATFORM_COUNTS_SQL), hosted.querySql(PLATFORM_LANGUAGES_SQL)]);
         // The record last: until it says the paths are applied, the next
         // build or sync anywhere re-applies them.
-        await recordApplied(hosted, reconciled, diff.next, recordMeter);
+        await recordApplied(hosted, reconciled, diff.next, clearableMarks(recordedFiles?.marks ?? new Map(), writer), recordMeter);
         if (hostedStats) hostedStats = withMeter(hostedStats, recordMeter, tPlatform);
       }
     } catch (err) {

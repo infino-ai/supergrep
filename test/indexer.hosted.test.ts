@@ -226,9 +226,13 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
         const gone = new Set([...predicate.matchAll(/'((?:[^']|'')*)'/g)].map((m) => m[1].replace(/''/g, "'")));
         const from = tableOf(call)!;
         if (RECORD_TABLES.includes(from)) {
-          // `(path IN (...)) AND hash <> ''` or `... AND hash = ''`.
-          const unapplied = predicate.endsWith("hash = ''");
-          const kept = record.get(from)!.filter((r) => !(gone.has(String(r.path)) && (r.hash === "") === unapplied));
+          // `(path IN (...)) AND hash <> ''`, or `... AND hash = ''`, which
+          // `AND writer IN (...)` narrows to the marks of those writers.
+          const unapplied = predicate.match(/AND hash = ''(?: AND writer IN \((.*)\))?$/);
+          const writers = unapplied?.[1] ? new Set([...unapplied[1].matchAll(/'((?:[^']|'')*)'/g)].map((m) => m[1].replace(/''/g, "'"))) : undefined;
+          const kept = record
+            .get(from)!
+            .filter((r) => !(gone.has(String(r.path)) && (unapplied ? r.hash === "" && (!writers || writers.has(String(r.writer ?? ""))) : r.hash !== "")));
           const n = record.get(from)!.length - kept.length;
           record.set(from, kept);
           return respond({ matched: n, n_tombstoned: n, n_not_found: 0 }, true);
@@ -509,7 +513,7 @@ describe("a build with a platform database (client vectors)", () => {
     expect(stats.vectors).toBe("none"); // local; only the platform's copy embeds
     expect(chunkAppends(platform.calls)).toHaveLength(0);
     // The record still lists the binary file, so a later build knows it was seen.
-    expect(platform.record()).toEqual([{ path: "blob.txt", hash: readFileState(dir)!.files["blob.txt"].hash }]);
+    expect(platform.record()).toEqual([{ path: "blob.txt", hash: readFileState(dir)!.files["blob.txt"].hash, writer: "" }]);
     expect(localRowCount(db)).toBe(0);
     const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema[created.schema.length - 1]).toEqual({ name: "embedding", type: "vector", dim: DIM });
@@ -1066,9 +1070,10 @@ describe("the platform's record of its table", () => {
     // the record now holds the new tree, with no marks left.
     const firstRecordWrite = calls.findIndex((c) => isRecordCall(c) && c.op === "append");
     expect(firstRecordWrite).toBeLessThan(calls.indexOf(del));
+    const writer = expect.stringMatching(/^[0-9a-f]{16}@\d+$/);
     expect((calls[firstRecordWrite].json as { data: Row[] }).data).toEqual([
-      { path: "src/small0.txt", hash: "" },
-      { path: "src/small2.txt", hash: "" },
+      { path: "src/small0.txt", hash: "", writer },
+      { path: "src/small2.txt", hash: "", writer },
     ]);
     const tree = await elsewhere(async (other) => {
       // The record and a build's own file state agree.
@@ -1247,7 +1252,12 @@ describe("the platform's record of its table", () => {
     const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
     expect(stats.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
     expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(1);
+    // The mark is this checkout's, which the build elsewhere cannot tell from
+    // a sync still under way: it stays until this checkout's next sync.
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toContain("");
+    expect(((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })) as SyncResult).filesChanged).toBe(1);
     expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).not.toContain("");
+    expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
   });
 
   it("lets an unchanged sync re-apply a path another machine's sync left marked", async () => {
@@ -1278,9 +1288,116 @@ describe("the platform's record of its table", () => {
     expect(outcome.action).toBe("synced");
     expect(outcome.filesChanged).toBe(1);
     expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(1);
-    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toEqual([readFileState(dir)!.files["src/small0.txt"].hash]);
+    // The other checkout's mark is young, and may be a sync still under way:
+    // it stays beside the applied hash, and the path is re-applied until it
+    // is cleared.
+    const applied = readFileState(dir)!.files["src/small0.txt"].hash;
+    const small0 = () =>
+      platform
+        .record()!
+        .filter((r) => r.path === "src/small0.txt")
+        .map((r) => r.hash)
+        .sort();
+    expect(small0()).toEqual(["", applied]);
     expect(localPaths(db)).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+    expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("synced");
+    expect(small0()).toEqual(["", applied]);
+    // Past STALE_MARK_MS it is a sync that stopped: the next sync here clears it.
+    for (const row of platform.record()!) if (row.hash === "") row.writer = `${String(row.writer).split("@")[0]}@${Date.now() - 25 * 60 * 60 * 1000}`;
+    expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("synced");
+    expect(small0()).toEqual([applied]);
     expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+  });
+
+  it("keeps another checkout's mark while its sync is under way, so that sync stopping after this one finished is re-applied", async () => {
+    const platform = fakePlatform();
+    writeFileSync(join(root, "x.txt"), "original\n");
+    await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+    const otherRoot = mkdtempSync(join(tmpdir(), "cx-other-tree-"));
+    try {
+      writeFileSync(join(otherRoot, "x.txt"), "original\n");
+      await elsewhere(async (other) => {
+        const otherOpts = { root: otherRoot, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" as const };
+        await indexRepo(otherOpts);
+        writeFileSync(join(root, "x.txt"), "this checkout\n");
+        writeFileSync(join(otherRoot, "x.txt"), "the other checkout\n");
+        // This checkout's sync marks x.txt and is held before it deletes the
+        // path's rows; its append then fails.
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => (release = resolve));
+        let reached!: () => void;
+        const atDelete = new Promise<void>((resolve) => (reached = resolve));
+        const paused = new HostedDb(TARGET, {
+          fetch: async (input, init) => {
+            const url = new URL(String(input));
+            if (url.pathname.includes("/delete") && url.searchParams.get("table") === TABLE) {
+              reached();
+              await held;
+            }
+            if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+            return platform.fetch(input, init);
+          },
+        });
+        const stopped = syncRepo({ root, db, hosted: paused, indexDirPath: dir, embedProvider: "platform" }).then(
+          () => undefined,
+          (err: Error) => err,
+        );
+        await atDelete;
+        // The other checkout's sync runs whole meanwhile, and leaves this
+        // checkout's mark in place.
+        expect((await syncRepo(otherOpts)).action).toBe("synced");
+        expect(platform.rows().map((r) => r.path)).toEqual(["x.txt"]);
+        expect(platform.record()!.filter((r) => r.path === "x.txt").map((r) => r.hash)).toContain("");
+        release();
+        expect(String(await stopped)).toMatch(/500/);
+        expect(platform.rows()).toEqual([]);
+      });
+      // A build of the other checkout's tree on a machine of its own sees the
+      // mark and re-applies x.txt.
+      const fresh = await elsewhere((third) => indexRepo({ root: otherRoot, db: third.db, hosted: platform.db(), indexDirPath: third.dir, embedProvider: "platform" }));
+      expect(fresh.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
+      expect(platform.rows().map((r) => r.path)).toEqual(["x.txt"]);
+    } finally {
+      rmSync(otherRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("carries through a reload only the marks another checkout may still be applying", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    const DAY_AND_MORE = 25 * 60 * 60 * 1000;
+    // Another checkout's young mark, one it left long ago, and one this
+    // checkout left in a run that ended.
+    platform.record()!.push(
+      { path: "src/small0.txt", hash: "", writer: `0123456789abcdef@${Date.now()}` },
+      { path: "src/small1.txt", hash: "", writer: `0123456789abcdef@${Date.now() - DAY_AND_MORE}` },
+    );
+    writeFileSync(join(root, "src", "small2.txt"), textFile(2, SMALL_LINES, "changedmarker"));
+    const failing = new HostedDb(TARGET, {
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+        return platform.fetch(input, init);
+      },
+    });
+    await expect(syncRepo({ root, db, hosted: failing, indexDirPath: dir, embedProvider: "platform" })).rejects.toThrow(/500/);
+    const marked = () => [
+      ...new Set(
+        platform
+          .record()!
+          .filter((r) => r.hash === "")
+          .map((r) => String(r.path)),
+      ),
+    ].sort();
+    expect(marked()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+
+    await build(platform, { reloadPlatform: true });
+    // The reload loaded every path, and keeps the young one's mark alone: its
+    // sync may yet delete the rows the reload loaded.
+    expect(marked()).toEqual(["src/small0.txt"]);
+    const fresh = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(fresh.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
   });
 
   it("gives a table with no record its record and marks before a sync's first write, so another machine re-applies a sync that stopped", async () => {
@@ -1313,10 +1430,18 @@ describe("the platform's record of its table", () => {
     expect(outcome.action).toBe("synced");
     expect(outcome.filesChanged).toBe(1);
     expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(1);
-    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toEqual([readFileState(dir)!.files["src/small0.txt"].hash]);
-    // A build elsewhere finds nothing left to apply, and the table whole.
+    // The other machine's mark stays beside the applied hash (it may be a
+    // sync still under way), so a build elsewhere re-applies the path, and
+    // leaves the table whole.
+    expect(
+      platform
+        .record()!
+        .filter((r) => r.path === "src/small0.txt")
+        .map((r) => r.hash)
+        .sort(),
+    ).toEqual(["", readFileState(dir)!.files["src/small0.txt"].hash]);
     const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
-    expect(stats.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    expect(stats.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
     expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
   });
 
@@ -1367,9 +1492,9 @@ describe("the platform's record of its table", () => {
     unlinkSync(join(root, "z.txt"));
     const dropped = (await syncRepo(opts())) as SyncResult;
     expect(dropped.action).toBe("noop");
-    // The record's two deletes are billed, with no append.
+    // The record's delete is billed, with no append, and no mark to clear.
     expect(dropped.hosted).toMatchObject({ appendCalls: 0 });
-    expect(dropped.hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * 2);
+    expect(dropped.hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL);
     expect(Object.keys(recorded(platform))).toEqual(["a.txt"]);
     expect(platform.rows().map((r) => r.path)).toEqual(["a.txt"]);
 
@@ -1542,6 +1667,17 @@ describe("the platform's record of its table", () => {
       const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
       // a.txt and z.txt applied, b.txt deleted; W's copy is left alone.
       expect(stats.hosted!.fromRecord).toEqual({ files: 3, chunks: 2 });
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "c.txt", "z.txt"]);
+      // The stopped sync's marks are this checkout's, and stay until its next
+      // sync, which re-applies their paths and clears them.
+      expect(
+        platform
+          .record()!
+          .filter((r) => r.hash === "")
+          .map((r) => r.path)
+          .sort(),
+      ).toEqual(["a.txt", "b.txt"]);
+      expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("synced");
       expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "c.txt", "z.txt"]);
       expect(platform.record()!.some((r) => r.hash === "")).toBe(false);
       const again = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
