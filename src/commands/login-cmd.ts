@@ -171,7 +171,7 @@ function stdinText(): string {
 export async function loginCmd(opts: LoginCmdOptions, deps: LoginDeps = {}): Promise<LoginResult> {
   if (opts.platform !== undefined) {
     throw new LoginError(
-      `the no-signup trial has ended, so --platform no longer creates an account. Create an API key in the Infino Cloud console at ${CONSOLE_URL}, then ${signInHint()}`,
+      `--platform does not create an account in this version: an account is made by signing up in the Infino Cloud console at ${CONSOLE_URL}. Create an API key there, then ${signInHint()}`,
     );
   }
   // Standard input is read once: a pipe has one key in it, and the second

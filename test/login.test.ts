@@ -242,7 +242,7 @@ describe("cx login --platform: no account is created from the command line", () 
     const { impl, calls } = withDatabases();
     for (const platform of [PLATFORM, true] as const) {
       await expect(loginCmd({ platform }, { stdin: () => KEY, fetch: impl })).rejects.toThrow(
-        /no-signup trial has ended.*https:\/\/platform\.infino\.ws.*cx login/,
+        /does not create an account in this version.*https:\/\/platform\.infino\.ws.*cx login/,
       );
     }
     expect(calls).toHaveLength(0);
