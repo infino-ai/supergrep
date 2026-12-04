@@ -48,6 +48,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { bold, dim, green, yellow } from "../core/output.js";
 import { API_KEY_ENV, MEMORY_ENV, MEMORY_ON } from "../core/config.js";
+import { DATA_SERVER_PACKAGE } from "../core/moved.js";
 import { HostedError } from "../core/hosted.js";
 import { createDatabase, databaseNameFor, requestTrial, type Trial } from "../core/account-api.js";
 import { readStoredAccount, readStoredKey, writeStoredAccount, writeStoredKey } from "../core/keystore.js";
@@ -221,8 +222,10 @@ interface ServerEntry {
   command: string;
   args: string[];
   alwaysLoad?: boolean;
-  /** Set when the Stop hooks are written too: the server then recalls the
-   * memory the memory hook writes (core/memory.ts). */
+  /** On the code server's entry, set when the Stop hooks are written too:
+   * the server then recalls the memory the memory hook writes
+   * (core/memory.ts). On the data server's, its settings
+   * (`dataServerEntry`). */
   env?: Record<string, string>;
 }
 
@@ -444,6 +447,61 @@ export function serverEntry(opts: InstallCmdOptions, version: string): ServerEnt
   const env = opts.withHooks ? { env: { [MEMORY_ENV]: MEMORY_ON } } : {};
   const [command, head] = commandFor(opts, version);
   return { command, args: [...head, ...tail], alwaysLoad: true, ...env };
+}
+
+/** The name of the second entry an install with an account writes beside
+ * `name`'s: the Infino MCP server (`DATA_SERVER_PACKAGE`), which serves the
+ * account's data under `infino_`-prefixed tools. Ours by its name, as the
+ * code server's entry is, so an install replaces it and an uninstall removes
+ * it and neither touches a server the person set up themselves. */
+export function dataServerName(name: string): string {
+  return `${name}-data`;
+}
+
+/** How the data server is run. */
+const DATA_SERVER_COMMAND = ["npx", "-y", DATA_SERVER_PACKAGE];
+/** The variables the data server reads: the database it serves, and the key. */
+const DATA_URI_ENV = "INFINO_MCP_URI";
+/** The stored key's file as a shell spells it for whoever runs the entry, so
+ * the config names nobody's home directory (core/keystore.ts, `accountDir`). */
+const STORED_KEY_FOR_SHELL = '"${CX_ACCOUNT_DIR:-$HOME/.infino}/key"';
+
+/** The data server's entry for the platform database `opts.db`: the same
+ * endpoint the code server's `--db` names, and the same key, found the way
+ * the code server finds it and never written here.
+ *
+ * The Infino MCP server reads its key from `INFINO_API_KEY` alone, where the
+ * code server also reads a key file. So where the key is in a file - the one
+ * `--api-key-file` names, or the stored account's - the entry runs the
+ * server through `sh`, which reads the file into the variable at each start;
+ * the environment's own key comes first, as it does for the code server,
+ * unless `--api-key-file` named one. With neither, and on Windows, which has
+ * no `sh`, the entry is the plain command and the key is the environment's.
+ * The wrapper is there only because that server reads no key file: when it
+ * does, the plain command is the whole entry. */
+export function dataServerEntry(opts: InstallCmdOptions, storedKey = readStoredKey() !== undefined, platform = process.platform): ServerEntry {
+  const env = { env: { [DATA_URI_ENV]: opts.db ?? "" } };
+  const [command, ...args] = DATA_SERVER_COMMAND;
+  const run = DATA_SERVER_COMMAND.join(" ");
+  const fromFile = (read: string, positional: string[]): ServerEntry => ({
+    command: "sh",
+    args: ["-c", `${API_KEY_ENV}=${read}; export ${API_KEY_ENV}; exec ${run}`, "sh", ...positional],
+    ...env,
+  });
+  if (platform === "win32") return { command, args, ...env };
+  if (opts.apiKeyFile) return fromFile('"$(cat "$1")"', [expandHome(opts.apiKeyFile)]);
+  if (storedKey) return fromFile(`"\${${API_KEY_ENV}:-$(cat ${STORED_KEY_FOR_SHELL})}"`, []);
+  return { command, args, ...env };
+}
+
+/** Whether a server entry read from a config runs the data server over the
+ * database `db`: one the person set up themselves, under whatever name,
+ * which a copy of ours would only duplicate. */
+function servesData(entry: unknown, db: string): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const { command, args, env } = entry as { command?: unknown; args?: unknown; env?: Record<string, unknown> };
+  const runs = [command, ...(Array.isArray(args) ? args : [])].some((word) => typeof word === "string" && word.includes(DATA_SERVER_PACKAGE));
+  return runs && String(env?.[DATA_URI_ENV] ?? "").replace(/\/+$/, "") === db.replace(/\/+$/, "");
 }
 
 /** The command and leading arguments that run this package, by the same
@@ -906,22 +964,28 @@ export async function installCmd(
   // shared ones an earlier version left (`withAnswerHooks`).
   const heirs = (server: string) => [answerFiguresHookEntry(opts, version, server)];
 
+  // The second entry an install with an account writes: the Infino MCP
+  // server, for the account's data (`dataServerEntry`). Ours by its name.
+  const dataName = dataServerName(name);
+
   if (opts.uninstall) {
     const settings = hooksHere ? readConfig(settingsPath) : {};
     const hadHooks = hooksHere && hasAnswerHooks(settings, name);
-    if (!(name in servers) && !hadHooks) {
+    const ours = [name, dataName].filter((n) => n in servers);
+    if (ours.length === 0 && !hadHooks) {
       console.log(`${yellow("nothing to remove")} - no ${bold(name)} server in ${configPath}`);
       return;
     }
-    const { [name]: _removed, ...rest } = servers;
+    const { [name]: _removed, [dataName]: _removedData, ...rest } = servers;
     const next: Config = { ...config, mcpServers: rest };
+    const removed = ours.map((n) => bold(n)).join(" and ");
     if (opts.dryRun) {
-      console.log(`${dim("would remove")} ${bold(name)} from ${configPath}${hadHooks ? ` and its hooks from ${settingsPath}` : ""}`);
+      console.log(`${dim("would remove")} ${removed || bold(name)} from ${configPath}${hadHooks ? ` and its hooks from ${settingsPath}` : ""}`);
       return;
     }
-    if (name in servers) writeConfig(configPath, next);
+    if (ours.length > 0) writeConfig(configPath, next);
     if (hadHooks) writeConfig(settingsPath, withAnswerHooks(settings, name, {}, settingsPath, heirs));
-    console.log(`${green("removed")} ${bold(name)} from ${configPath}${hadHooks ? ` and its hooks from ${settingsPath}` : ""}`);
+    console.log(`${green("removed")} ${removed || bold(name)} from ${configPath}${hadHooks ? ` and its hooks from ${settingsPath}` : ""}`);
     console.log(dim("Restart the client to drop the server."));
     return;
   }
@@ -939,7 +1003,19 @@ export async function installCmd(
   }
   const entry = serverEntry({ ...opts, db: setup.db, withHooks }, version);
   const existed = name in servers;
-  const next: Config = { ...config, mcpServers: { ...servers, [name]: entry } };
+  // With an account, the data server beside the code server, on the same
+  // database with the same key; without one, the code server alone, and a
+  // data entry an earlier install wrote goes. A data server the person set
+  // up themselves over the same database, under another name, is left as
+  // the one there is.
+  const { [dataName]: _earlierData, ...others } = servers;
+  const theirData = setup.db ? Object.keys(others).find((n) => n !== name && servesData(others[n], setup.db!)) : undefined;
+  const dataEntry = setup.db && !theirData ? dataServerEntry({ ...opts, db: setup.db }) : null;
+  if (setup.db && theirData) setup.notes.push(`No ${dataName} entry written: ${theirData} already runs ${DATA_SERVER_PACKAGE} in ${configPath}.`);
+  if (dataEntry && dataEntry.command !== "sh" && (opts.apiKeyFile || readStoredKey() !== undefined)) {
+    setup.notes.push(`${dataName} reads its key from ${API_KEY_ENV} alone on this system: set it in the client's environment.`);
+  }
+  const next: Config = { ...config, mcpServers: { ...others, [name]: entry, ...(dataEntry ? { [dataName]: dataEntry } : {}) } };
   const hookEntries = withHooks ? answerHooks({ ...opts, db: setup.db }, version, name) : {};
   const hookCount = answerHookCount(hookEntries);
   const settings = hooksHere ? readConfig(settingsPath) : {};
@@ -949,6 +1025,10 @@ export async function installCmd(
   if (opts.dryRun) {
     console.log(`${dim(existed ? "would replace" : "would write")} ${bold(name)} in ${configPath}:`);
     console.log(JSON.stringify(entry, null, CONFIG_INDENT));
+    if (dataEntry) {
+      console.log(`${dim("would write")} ${bold(dataName)} beside it, for the account's data:`);
+      console.log(JSON.stringify(dataEntry, null, CONFIG_INDENT));
+    }
     if (hookCount) {
       console.log(`${dim("would write")} ${hookCount} hook(s) (${bold(ANSWER_STOP_HOOK_EVENT)}) for ${bold(name)} in ${settingsPath}`);
     }
@@ -960,6 +1040,9 @@ export async function installCmd(
   if (settingsChange && nextSettings) writeConfig(settingsPath, nextSettings);
   console.log(`${green(existed ? "updated" : "installed")} ${bold(name)} in ${configPath}`);
   console.log(`  ${dim(entry.command)} ${dim(entry.args.join(" "))}`);
+  if (dataEntry) {
+    console.log(`${green("installed")} ${bold(dataName)} beside it: the Infino MCP server (${DATA_SERVER_PACKAGE}), for the account's data`);
+  }
   if (hookCount) {
     console.log(
       `  ${dim(`${hookCount} hooks in ${settingsPath}: the model is sent back once to compute with sql any figure of its answer no tool result holds, and each turn is kept in the database's memory`)}`,

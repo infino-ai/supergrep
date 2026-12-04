@@ -523,12 +523,6 @@ export class HostedDb {
   get validatesOnRead(): boolean {
     return !this.validateUnsupported;
   }
-  /** Whether a read that asks for a rerank may still get one: false once
-   * this platform has said it offers none, so a caller sizing a read for the
-   * grader (a find's pool) asks for only the rows it will return. */
-  get reranksOnRead(): boolean {
-    return !this.rerankUnsupported;
-  }
 
   readonly target: HostedTarget;
   private readonly fetchImpl: typeof fetch;
@@ -578,13 +572,6 @@ export class HostedDb {
   async listTables(): Promise<string[]> {
     const exchange = await this.call({ op: "list_tables", method: "POST", acceptJson: true, timeoutMs: this.timeoutMs });
     return this.parseJson(exchange, "list_tables") as string[];
-  }
-
-  /** `POST /v1/schema/{db}` with `{table_name}`: the platform's JSON column
-   * descriptors (`[{name, type, nullable, ...}]`), parsed as they came. */
-  async schema(table: string): Promise<RowRecord> {
-    const exchange = await this.postJson("schema", { table_name: table }, true);
-    return this.parseJson(exchange, "schema") as RowRecord;
   }
 
   /** `POST /v1/create_table/{db}`: `{table_name, schema, indexes}`. A bare
@@ -668,26 +655,6 @@ export class HostedDb {
     return this.parseJson(exchange, "cite") as RowRecord;
   }
 
-  /** `POST /v1/join_keys/{db}`: the keys two or more tables join on, found
-   * on their values by the platform - never by matching column names. Each
-   * join comes with the two sides, the share of the referencing side's values
-   * found on the other, whether a statement counted it, and `predicate`, the
-   * `ON` clause ready to paste (`logs.instance_id = issues.instance_id`,
-   * `split_part(code.path, '/', 1) = issues.project`). The first call over
-   * a pair counts it on the data and the platform remembers the verdict;
-   * later calls read it back. What an agent calls before it writes a JOIN. */
-  async joinKeys(tables: readonly string[]): Promise<RowRecord> {
-    const exchange = await this.call({
-      op: "join_keys",
-      method: "POST",
-      body: jsonify({ tables }),
-      contentType: JSON_CONTENT_TYPE,
-      acceptJson: true,
-      timeoutMs: this.timeoutMs,
-    });
-    return this.parseJson(exchange, "join_keys") as RowRecord;
-  }
-
   /** `POST /v1/graph_expand/{db}`: the rows of the other tables the
    * platform's graph links to these rows of `table` - the rows a verified
    * join reaches from their key values, the definitions of the names a code
@@ -710,23 +677,6 @@ export class HostedDb {
       timeoutMs: this.timeoutMs,
     });
     return (this.parseJson(exchange, "graph_expand") as RowRecord | null) ?? {};
-  }
-
-  /** `POST /v1/graph_facts/{db}`: one read statement over the facts the
-   * platform's graph read from this database's text - its `facts` table,
-   * kept beside the database and never in its catalog, so no statement over
-   * the database can name it. Its rows, and a note when the deployment builds
-   * no graph. */
-  async graphFacts(sql: string): Promise<RowRecord> {
-    const exchange = await this.call({
-      op: "graph_facts",
-      method: "POST",
-      body: jsonify({ sql }),
-      contentType: JSON_CONTENT_TYPE,
-      acceptJson: true,
-      timeoutMs: this.timeoutMs,
-    });
-    return (this.parseJson(exchange, "graph_facts") as RowRecord | null) ?? {};
   }
 
   /** `GET /v1/table_card/{db}?table=[&tier=]`: the table's card - its schema
@@ -833,20 +783,6 @@ export class HostedDb {
     return this.parseJson(exchange, "hydrate") as RowRecord;
   }
 
-  /** `DELETE /v1/hydrate/{db}?table=`: cancel the table's live job (`202`,
-   * the job now `cancelling`, returned) or clear an ended one so the table
-   * can be hydrated again (`200`, no body: null). */
-  async hydrateCancel(table: string): Promise<RowRecord | null> {
-    const exchange = await this.call({
-      op: "hydrate",
-      method: "DELETE",
-      query: { table },
-      acceptJson: true,
-      timeoutMs: this.timeoutMs,
-    });
-    return this.parseJson(exchange, "hydrate") as RowRecord | null;
-  }
-
   /** `POST /v1/hydrate/{db}/uploads`: open an upload of files that are in
    * no bucket yet into the database's storage - files on the machine this
    * runs on, or on one it reaches (core/uploads.ts). `files` are each file's
@@ -921,24 +857,6 @@ export class HostedDb {
     const body: RowRecord = { query, k };
     if (kinds?.length) body.kinds = [...kinds];
     return this.rows(await this.postJson("recall", body, true), "recall");
-  }
-
-  /** `POST /v1/page/{db}`: the page a row of `table` came from - the row's
-   * `document` and a page counted from 1 - as its scanned image:
-   * `{media_type, data, width, height}`, `data` base64. Where the table's
-   * documents lie is the deployment's to say (its card's `pages`); the
-   * platform reads the document there, with the database's own credential,
-   * and refuses a page drawn rather than scanned by name. */
-  async page(table: string, document: string, page: number): Promise<RowRecord> {
-    return this.parseJson(await this.postJson("page", { table, document, page }, true), "page") as RowRecord;
-  }
-
-  /** POST /v1/fetch/{database}: the text of the web page at `url`, from
-   * character `offset` on - `{url, content_type, text, offset, total_chars,
-   * next_offset}`. The platform reads the page, and refuses an address that
-   * is not on the public internet. */
-  async webFetch(url: string, offset: number): Promise<RowRecord> {
-    return this.parseJson(await this.postJson("fetch", { url, offset }, true), "fetch") as RowRecord;
   }
 
   /** `POST /v1/delete/{db}?table=T&predicate=P` (no body): the mutation's
@@ -1063,40 +981,6 @@ export class HostedDb {
         },
         true,
       ).then((exchange) => this.checkedRows(exchange, "hybrid_search").rows),
-    );
-  }
-
-  /** `POST /v1/vector_search/{db}` with `query_text`: the `k` rows nearest
-   * `text` by `field`, the text embedded on the platform. The platform
-   * embeds it only for an embedding column of the model it embeds queries
-   * with, and refuses any other column with a 400 saying why - for a column
-   * filled under another model, both models named. No projection is sent,
-   * so each row comes back as the engine's `_id` and `score`. */
-  async vectorSearchText(table: string, field: string, text: string, k: number): Promise<RowRecord[]> {
-    return this.rows(
-      await this.postJson("vector_search", { table_name: table, field_name: field, query_text: text, k }, true),
-      "vector_search",
-    );
-  }
-
-  /** `POST /v1/bm25_search/{db}`: the keyword leg alone over the HOSTED
-   * index, returned as rows. The search a table without an embedding column
-   * gets: there is no vector to fuse, and asking `hybrid_search` for one is
-   * a 400. Same `Or` as the hybrid search, for the same reason. */
-  async bm25Search(
-    table: string,
-    field: string,
-    query: string,
-    k: number,
-    projection: string[],
-    rerank?: ReadChecks["rerank"],
-  ): Promise<RowRecord[]> {
-    return this.withRerank({ rerank }, (asked) =>
-      this.postJson(
-        "bm25_search",
-        { table_name: table, field_name: field, query, k, mode: "Or", projection, ...readChecks(asked) },
-        true,
-      ).then((exchange) => this.checkedRows(exchange, "bm25_search").rows),
     );
   }
 

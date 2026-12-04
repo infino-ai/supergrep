@@ -97,3 +97,9 @@ stack alongside it over MCP. Where it wins and where it does not, by kind of
 question, is measured on the [README](README.md#where-it-wins-and-where-it-does-not)
 and stated plainly; see [docs/tradeoffs.md](docs/tradeoffs.md) for the rest
 of the limits.
+
+It is code search only. The tools over the tables of an Infino account, and
+over a local Infino database, are the Infino MCP server's
+(`@infino-ai/mcp-server`), and do not come back here: `src/core/moved.ts` is
+the table of what went where, and
+[docs/plugins.md](docs/plugins.md#account-data-moved) the page for it.

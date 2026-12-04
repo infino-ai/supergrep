@@ -36,7 +36,7 @@ process.env.CX_AUTO_INDEX = "0";
 delete process.env.CX_NO_RECEIPT;
 delete process.env.CX_INDEX_DIR;
 
-const { SQL_DESCRIPTION, FIND_BY_BARE_NAME, indexFirst, findHint, isLogIndex, logIndexInstructions } = await import("../src/mcp/server.js");
+const { SQL_DESCRIPTION, FIND_BY_BARE_NAME, CODE_ONLY_SENTENCE, indexFirst, findHint, isLogIndex, logIndexInstructions } = await import("../src/mcp/server.js");
 const { API_KEY_ENV, MANIFEST_NAME, TABLE, DEFAULT_TABLE, configureHosted, hostedSettingsFromFlags } = await import("../src/core/config.js");
 
 /** One chunk as the hosted search returns it. */
@@ -243,12 +243,11 @@ describe("the chunks table with the platform up", () => {
     await stop(s);
   });
 
-  it("listed the database's tables once and read the one card at startup, and nothing else: the default table is not probed for its shape", () => {
+  it("read the one card at startup, and nothing else: the table is not probed for its shape, and the database's other tables are not listed", () => {
     expect(TABLE).toBe(DEFAULT_TABLE);
-    // The database's tables, once - the platform lists no other here - then
-    // the enriched card (the default tier) and, since the platform has none,
-    // the lean one it falls back to - one card, two asks.
-    expect(s.startup).toEqual(["list_tables", "table_card", "table_card"]);
+    // The enriched card and, since the platform has none, the lean one it
+    // falls back to - one card, two asks.
+    expect(s.startup).toEqual(["table_card", "table_card"]);
     expect(s.sent.filter((x) => x.op === "table_card").slice(0, 2).map((x) => x.body?.tier)).toEqual(["enriched", "lean"]);
   });
 
@@ -329,6 +328,37 @@ describe("the chunks table with the platform up", () => {
     expect(searches[1]?.rerank).toBeUndefined();
   });
 
+  it("runs a statement that opens with a comment as written", async () => {
+    // Opening with a comment is not refused as not read-only, and the
+    // statement reaches the platform with its comments, the placeholder
+    // folded into the platform's own.
+    const before = s.sent.length;
+    const written = `-- the files about body\nSELECT path FROM hybrid_search('${TABLE}','content','body','embedding', {{q}}, 30) WHERE lang <> '--ts' /* ranked */`;
+    const r = await call(s, "sql", { query: written, embed: { q: "body" } });
+    expect(r.ok, String(r.value)).toBe(true);
+    expect(s.sent.slice(before).find((x) => x.op === "query_sql")?.body?.query).toBe(written.replace("{{q}}", HOSTED_PLACEHOLDER));
+  });
+
+  it("refuses a block comment that never closes before anything runs, saying how to close it", async () => {
+    // The nested opener in `src/*` leaves the comment open, so the WHERE
+    // after it would be read as the comment and the count would run over
+    // every row; the engine reads it the same way and refuses it.
+    const before = s.sent.length;
+    const r = await call(s, "sql", { query: `SELECT count(*) FROM ${TABLE} /* the files under src/* */ WHERE lang = 'ts'` });
+    expect(r.ok).toBe(false);
+    expect(String(r.value)).toContain("a /* comment in the statement never closes");
+    expect(s.sent.slice(before)).toEqual([]);
+  });
+
+  it("offers no tool of the account's data, and says once whose those are", async () => {
+    const { tools } = await s.client.listTools();
+    expect(tools.map((t) => t.name).sort()).toEqual(["find", "read", "search", "sql"]);
+    for (const tool of tools) expect(Object.keys(tool.inputSchema.properties ?? {})).not.toContain("database");
+    const instructions = s.client.getInstructions() ?? "";
+    expect(instructions.split(CODE_ONLY_SENTENCE)).toHaveLength(2);
+    expect(instructions).toContain("the Infino MCP server's, whose tools are prefixed infino_.");
+  });
+
   it("sent no write and left no manifest", () => {
     expectNothingBuilt(s);
   });
@@ -347,53 +377,32 @@ const withApiRoutes = () =>
     cite: (body) => [200, { answer: body?.answer, citations: 1, held: 1, rows_read: 3, model_tokens: 0 }],
   });
 
-describe("the chunks table with CX_API_TOOLS=1 and no agent tools: the platform's routes as tools", () => {
+describe("the chunks table with CX_API_TOOLS=1: the citation pass as a tool", () => {
   let s: Started;
   beforeAll(async () => {
     process.env.CX_API_TOOLS = "1";
-    process.env.CX_AGENT_TOOLS = "0";
     s = await start(withApiRoutes(), "cx-chunks-api-");
   });
   afterAll(async () => {
     delete process.env.CX_API_TOOLS;
-    delete process.env.CX_AGENT_TOOLS;
     await stop(s);
   });
 
-  it("registers table_card, validate and cite beside find, search and sql, and names them; sql carries neither card nor verdict", async () => {
+  it("registers cite beside find, read, search and sql, and names it; sql keeps its card and its verdict", async () => {
     const { tools } = await s.client.listTools();
-    const names = tools.map((t) => t.name);
-    expect(names).toEqual(expect.arrayContaining(["find", "search", "sql", "table_card", "validate", "cite"]));
-    expect(names).not.toContain("ask");
-    expect(names).not.toContain("answer");
+    expect(tools.map((t) => t.name).sort()).toEqual(["cite", "find", "read", "search", "sql"]);
     const sql = tools.find((t) => t.name === "sql")?.description ?? "";
-    expect(sql).not.toContain("'validation'");
-    expect(sql).not.toContain("The table's own measured shape");
-    expect(sql).toContain("read the table's measured shape with table_card");
+    expect(sql).toContain("'validation'");
+    expect(sql).toContain("The table's own measured shape");
     const instructions = s.client.getInstructions() ?? "";
-    expect(instructions).toContain("- table_card -");
-    expect(instructions).toContain("- validate -");
     expect(instructions).toContain("- cite -");
     expect(instructions).not.toContain("- ask -");
-    // The tables were listed and the card was still read at startup for the
-    // sql text; under the tools it is the model's to ask for, so nothing
-    // folds it in.
-    expect(s.startup).toEqual(["list_tables", "table_card"]);
+    // The card, read at startup for the sql text, and its rendering asked
+    // for once.
+    expect(s.startup).toEqual(["table_card", "table_card"]);
   });
 
-  it("table_card returns the card, validate sends the question with the statement and rows, cite sends the draft", async () => {
-    const card = await call(s, "table_card", {});
-    expect(card.ok).toBe(true);
-    expect(card.ops).toEqual(["table_card"]);
-    expect(card.value).toEqual(CARD);
-
-    const verdict = await call(s, "validate", { question: "where is f?", statement: "SELECT 1", rows: [{ path: "src/a.ts" }] });
-    expect(verdict.ok).toBe(true);
-    expect(verdict.ops).toEqual(["validate"]);
-    expect(verdict.value).toMatchObject({ valid: true, check: "anchors", rows: 1 });
-    const sent = s.sent.at(-1)?.body;
-    expect(sent).toMatchObject({ table_name: TABLE, field_name: "content", statement: "SELECT 1", question: "where is f?", rows: [{ path: "src/a.ts" }] });
-
+  it("cite sends the draft", async () => {
     const cited = await call(s, "cite", { answer: "f is at src/a.ts:1.", question: "where is f?" });
     expect(cited.ok).toBe(true);
     expect(cited.ops).toEqual(["cite"]);
@@ -401,187 +410,46 @@ describe("the chunks table with CX_API_TOOLS=1 and no agent tools: the platform'
     expect(s.sent.at(-1)?.body).toMatchObject({ table_name: TABLE, field_name: "content", answer: "f is at src/a.ts:1.", question: "where is f?" });
   });
 
-  it("a sql statement under the tools returns rows with no verdict attached", async () => {
+  it("a sql statement under the tool still carries its verdict", async () => {
     // A statement that embeds runs on the platform (the local index is not
-    // built here); with the tools on, no validate follows it.
+    // built here), checked on the same request.
     const statement = `SELECT path FROM hybrid_search('${TABLE}','content','body','embedding', {{q}}, 30)`;
     const r = await call(s, "sql", { query: statement, embed: { q: "body" }, question: "where is body?" });
     expect(r.ok, String(r.value)).toBe(true);
     expect(r.ops).toContain("query_sql");
-    expect(r.ops).not.toContain("validate");
-    expect((r.value as Record<string, unknown>).validation).toBeUndefined();
+    expect((r.value as Record<string, unknown>).validation).toMatchObject({ valid: true, check: "anchors" });
   });
 });
 
-/** The platform with two sibling tables the primary may join, listed beside
- * it in the database: their schemas
- * and cards answered by name (the primary has no card), the cards saying
- * nothing about keys, join_keys answering with them, and query_sql
- * answering any statement. */
-const ISSUES_FIELDS = [{ name: "instance_id", type: "utf8" }, { name: "project", type: "utf8" }, { name: "problem_statement", type: "large_utf8" }];
-const LOGS_FIELDS = [{ name: "path", type: "utf8" }, { name: "start_line", type: "i64" }, { name: "content", type: "large_utf8" }, { name: "instance_id", type: "utf8" }, { name: "resolved", type: "utf8" }];
-/** The joins as join_keys writes them: the logs' issue id into the issues,
- * and the code's first path segment against the issues' project. */
-const LOGS_TO_ISSUES = { from_table: "chunks_swelogs", from_column: "instance_id", to_table: "swe_issues", to_column: "instance_id", inclusion: 1, coverage: 0.6, verified: false };
-const CODE_TO_ISSUES = { from_table: TABLE, from_column: "path", from_expression: "split_part({column}, '/', 1)", to_table: "swe_issues", to_column: "project", inclusion: 1, coverage: 1, verified: false };
-const siblingCard = (table: string, fields: Array<{ name: string; type: string }>) => ({
-  card: { table, rows: 10, schema: fields.map((f) => ({ name: f.name, type: f.type, index: f.type === "large_utf8" ? "fts" : "scalar" })), sample_rows: [] },
-  tier: "lean",
-  built_ms: 1,
-  storage_bytes: 1,
-});
-const withSiblings = () =>
-  scriptPlatform({
-    list_tables: () => [200, [TABLE, "swe_issues", "chunks_swelogs"]],
-    schema: (body) => (body?.table_name === "swe_issues" ? [200, ISSUES_FIELDS] : body?.table_name === "chunks_swelogs" ? [200, LOGS_FIELDS] : [404, { error: "no such table" }]),
-    // A card is the table's own shape and carries no key to any other table.
-    table_card: (query) =>
-      query?.table === "swe_issues"
-        ? [200, siblingCard("swe_issues", ISSUES_FIELDS)]
-        : query?.table === "chunks_swelogs"
-        ? [200, siblingCard("chunks_swelogs", LOGS_FIELDS)]
-        : [404, { error: "no card" }],
-    // The route an agent calls before it writes a JOIN: the keys, each
-    // once, with the predicate written out.
-    join_keys: (body) =>
-      Array.isArray(body?.tables) && (body.tables as string[]).length >= 2
-        ? [200, { joins: [{ ...LOGS_TO_ISSUES, predicate: "chunks_swelogs.instance_id = swe_issues.instance_id" }, { ...CODE_TO_ISSUES, predicate: "split_part(chunks.path, '/', 1) = swe_issues.project" }], pairs: 3, counted: 0, model_tokens: 0 }]
-        : [400, { error: "two tables at least" }],
-    hybrid_search: () => [200, [CHUNK]],
-    query_sql: () => [200, [{ project: "astropy__astropy", issues: 21, resolved: 10 }]],
-    validate: () => [200, { valid: true, check: "unchecked" }],
-  });
-
-describe("the chunks table with other tables in its database: the tables a statement may join", () => {
+describe("the chunks table with CX_MEMORY=1: memory recalled beside a search", () => {
   let s: Started;
   beforeAll(async () => {
-    s = await start(withSiblings(), "cx-chunks-siblings-");
+    process.env.CX_MEMORY = "1";
+    s = await start(
+      scriptPlatform({
+        list_tables: () => [200, [TABLE]],
+        table_card: () => [404, { error: "no card" }],
+        hybrid_search: () => [200, [CHUNK]],
+        graph_expand: () => NO_GRAPH,
+        recall: () => [200, [{ kind: "answer", question: "where is the body?", content: "In f, at src/a.ts.", path: null, session_id: "s1", created_at: 1, score: 0.9 }]],
+      }),
+      "cx-chunks-memory-",
+    );
   });
   afterAll(async () => {
+    delete process.env.CX_MEMORY;
     await stop(s);
   });
 
-  it("names the siblings once in the sql text, without their columns, and counts them in the instructions", async () => {
-    // Startup listed the database's tables once, then read each sibling's
-    // schema (and asked for its card), nothing more.
-    expect(s.startup.filter((op) => op === "list_tables").length).toBe(1);
-    expect(s.startup.filter((op) => op === "schema").length).toBe(2);
-    expect(s.sent.filter((sent) => sent.op === "schema").map((sent) => sent.body?.table_name).sort()).toEqual(["chunks_swelogs", "swe_issues"]);
-    const { tools } = await s.client.listTools();
-    const sql = tools.find((t) => t.name === "sql")?.description ?? "";
-    expect(sql).toContain("joinable with chunks in one statement");
-    // Named once, with no column list: their columns are one
-    // describe_columns away.
-    expect(sql).toMatch(/joinable with chunks in one statement: (swe_issues, chunks_swelogs|chunks_swelogs, swe_issues)\./);
-    expect(sql).not.toContain("swe_issues(instance_id");
-    expect(sql).not.toContain("chunks_swelogs(path");
-    expect(tools.map((t) => t.name)).toContain("describe_columns");
-    // No key reaches the tool text. Each card is asked for by table, tier
-    // and its share of the card budget alone (a card route parameter that
-    // handed joins back with the card is gone); no join_keys call is made
-    // at startup; the worked JOIN carries a placeholder and says to call
-    // join_keys first, so no key is ever written into this text, by hand or
-    // by a startup call.
-    const cardAsks = s.sent.filter((sent) => sent.op === "table_card").map((sent) => [sent.body?.table, Object.keys(sent.body ?? {}).sort()]);
-    expect(cardAsks).toContainEqual(["swe_issues", ["families", "table", "tier", "whole"]]);
-    expect(cardAsks).toContainEqual(["chunks_swelogs", ["families", "table", "tier", "whole"]]);
-    expect(s.sent.filter((sent) => sent.op === "join_keys")).toEqual([]);
-    expect(sql).not.toContain("Keys found on the tables' values");
-    expect(sql).not.toContain("instance_id = swe_issues.instance_id");
-    expect(sql).toContain("JOIN chunks ON <the predicate join_keys returned> WHERE ...");
-    // The siblings' cards here are lean, so the lean wording stands under
-    // the enriched default.
-    expect(sql).toContain("The keys are not written here: call join_keys with the tables first and paste its predicate into ON");
-    // The rule, in the owner's words, heads the sibling text and the
-    // routing line (2026-09-24: "it's not forceful enough").
-    const rule = "YOU MUST CALL join_keys BEFORE ANY sql CALL IF THE QUERY INVOLVES MORE THAN ONE TABLE.";
-    expect(sql.indexOf(rule)).toBeGreaterThan(-1);
-    expect(sql.indexOf(rule)).toBeLessThan(sql.indexOf("Also in this database"));
-    expect(s.client.getInstructions() ?? "").toContain(`- ${rule}`);
-    // The model has join_keys as a tool of its own on any hosted server,
-    // API-tools mode or not, named in the routing line; a call returns the
-    // platform's keys with their predicates.
-    const joinKeysTool = tools.find((t) => t.name === "join_keys");
-    expect(joinKeysTool?.description).toContain("never by matching column names");
-    expect(s.client.getInstructions() ?? "").toContain("call join_keys with the tables for the keys, then write the JOIN");
-    const r = await call(s, "join_keys", { tables: ["chunks_swelogs", "swe_issues"] });
-    expect(r.ok).toBe(true);
-    expect(((r.value as Record<string, unknown>).joins as unknown[]).length).toBe(2);
-    expect(r.ops).toEqual(["join_keys"]);
-    const instructions = s.client.getInstructions() ?? "";
-    // A question across the tables is one JOIN, written once join_keys has
-    // returned the keys.
-    expect(instructions).toContain(`- ${rule} sql also joins chunks with the 2 other tables the sql tool's text names in one statement`);
-    expect(instructions).toContain("call join_keys with the tables for the keys, then write the JOIN");
-    // The siblings come second in the sql text, before the recipes and the
-    // card.
-    expect(sql.indexOf("joinable with chunks in one statement")).toBeLessThan(sql.indexOf("The search functions are table-valued"));
-    // Counted here, named once in the sql text.
-    expect(instructions).toContain("beside it in the same database 2 other tables, named once in the sql tool's text");
-    expect(instructions).not.toContain("swe_issues");
-  });
-
-  it("runs a statement across the tables on the platform once the platform's key is in it, asking join_keys itself first", async () => {
-    const r = await call(s, "sql", {
-      query: "SELECT i.project, count(*) AS issues FROM swe_issues i JOIN chunks_swelogs l ON l.instance_id = i.instance_id GROUP BY i.project",
-      question: "how many issues per project have a log?",
-    });
+  it("asks the platform for the memory nearest the query and carries it on the result; find asks nothing", async () => {
+    const r = await call(s, "search", { query: "body", k: 3 });
     expect(r.ok, String(r.value)).toBe(true);
-    // The gate asked the platform for the keys of exactly the tables named,
-    // then the statement ran; a second statement over the same tables asks
-    // no second time.
-    expect(r.ops[0]).toBe("join_keys");
-    expect(r.ops).toContain("query_sql");
-    // (The earlier test in this block called the join_keys tool by hand; the
-    // gate's own call names the tables in the statement's order.)
-    expect(s.sent.filter((sent) => sent.op === "join_keys").map((sent) => sent.body?.tables)).toContainEqual(["swe_issues", "chunks_swelogs"]);
-    expect((r.value as Record<string, unknown>).rows).toEqual([{ project: "astropy__astropy", issues: 21, resolved: 10 }]);
-    const again = await call(s, "sql", { query: "SELECT count(*) FROM chunks_swelogs l JOIN swe_issues i ON i.instance_id = l.instance_id" });
-    expect(again.ok, String(again.value)).toBe(true);
-    expect(again.ops).not.toContain("join_keys");
-  });
-
-  it("refuses a statement across the tables written on no key the platform found, and hands back the keys", async () => {
-    // The shape the model wrote when measured (2026-09-24): the two columns
-    // matched by name in a correlated subquery, no join_keys call.
-    const r = await call(s, "sql", {
-      query: "SELECT i.instance_id FROM swe_issues i WHERE i.instance_id IN (SELECT instance_id FROM chunks_swelogs WHERE resolved = 'false')",
-    });
-    expect(r.ok).toBe(false);
-    const text = String(r.value);
-    expect(text).toContain("sql refused: the statement spans swe_issues, chunks_swelogs without a key the platform found on their values");
-    expect(text).toContain("chunks_swelogs.instance_id = swe_issues.instance_id");
-    expect(text).not.toContain("split_part(chunks.path");
-    expect(r.ops).not.toContain("query_sql");
-    // A statement over one table is never gated and asks for no keys.
-    const one = await call(s, "sql", { query: "SELECT count(*) FROM chunks_swelogs WHERE resolved = 'false'" });
-    expect(one.ok, String(one.value)).toBe(true);
-    expect(one.ops).not.toContain("join_keys");
-  });
-
-  it("runs a statement that opens with a comment as written, the gate reading it without its comments", async () => {
-    // Opening with a comment is no longer refused as not read-only (13 such
-    // refusals on the demo from 2026-09-30), and a table named in a comment
-    // is not one the statement spans. `chunks` with `chunks_swelogs` is a
-    // set of tables no earlier statement here asked the keys of, so a gate
-    // that read the comment would ask for them now.
-    const before = s.sent.length;
-    const statement = "-- then join chunks on the path\nSELECT count(*) FROM chunks_swelogs WHERE resolved = '--false' /* the failing runs */";
-    const r = await call(s, "sql", { query: statement });
-    expect(r.ok, String(r.value)).toBe(true);
-    expect(r.ops).not.toContain("join_keys");
-    expect(s.sent.slice(before).find((x) => x.op === "query_sql")?.body?.query).toBe(statement);
-  });
-
-  it("refuses a block comment that never closes before anything runs, saying how to close it", async () => {
-    // The nested opener in `src/*` leaves the comment open, so the WHERE
-    // after it would be read as the comment and the count would run over
-    // every row; the engine reads it the same way and refuses it.
-    const before = s.sent.length;
-    const r = await call(s, "sql", { query: "SELECT count(*) FROM chunks_swelogs /* the runs under src/* */ WHERE resolved = 'false'" });
-    expect(r.ok).toBe(false);
-    expect(String(r.value)).toContain("a /* comment in the statement never closes");
-    expect(s.sent.slice(before)).toEqual([]);
+    expect(r.ops).toContain("recall");
+    expect(s.sent.find((x) => x.op === "recall")?.body).toMatchObject({ query: "body" });
+    const memory = (r.value as { memory?: { hits: Array<Record<string, unknown>> } }).memory;
+    expect(memory?.hits[0]).toMatchObject({ kind: "answer", content: "In f, at src/a.ts." });
+    const found = await call(s, "find", { query: "body" });
+    expect(found.ops).toEqual([]);
   });
 });
 
@@ -596,13 +464,12 @@ describe("the chunks table with the platform answering 503 at spawn", () => {
     await stop(s);
   });
 
-  it("came up at once: one listing attempt, one card attempt, no retry, and the handshake never waited on the platform", () => {
-    // The listing and the card are best-effort and asked for with no
-    // cold-start retries, and the default table is not probed; a startup
-    // that retried any would hold the MCP handshake for the cold-start
-    // budget - two minutes, past a client's startup timeout - and the
-    // session would lose the local tools.
-    expect(s.startup).toEqual(["list_tables", "table_card"]);
+  it("came up at once: one card attempt, no retry, and the handshake never waited on the platform", () => {
+    // The card is best-effort and asked for with no cold-start retries, and
+    // the table is not probed; a startup that retried would hold the MCP
+    // handshake for the cold-start budget - two minutes, past a client's
+    // startup timeout - and the session would lose the local tools.
+    expect(s.startup).toEqual(["table_card"]);
     expect(s.startupMs).toBeLessThan(STARTUP_MS_MAX);
   });
 

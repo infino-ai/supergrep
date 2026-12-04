@@ -4,7 +4,7 @@
 // A build's platform copy, loaded from this machine's disk: the chunks this
 // machine cut (the same rows its local index holds) written out as one NDJSON
 // file, uploaded into the database's storage over the platform's upload
-// sessions (the `hydrate` tool's own path, uploads.ts), and appended to the
+// sessions, and appended to the
 // table this client created by a platform load job, which this waits for. A
 // load job embeds a whole build's chunks across the platform's hosts at once:
 // measured on the platform, 9,281 chunks in 124 s, where appending them 512
@@ -95,8 +95,7 @@ export interface LoadResult {
 export async function loadRows(hosted: HostedDb, opts: LoadOptions): Promise<LoadResult> {
   const size = statSync(opts.rowsPath).size;
   const name = basename(opts.rowsPath);
-  // A client of the platform's API opens its uploads for the API's own origin,
-  // as the `hydrate` tool does (mcp/server.ts).
+  // A client of the platform's API opens its uploads for the API's own origin.
   const accepted = await hosted.openUploads(new URL(hosted.target.baseUrl).origin, [{ name, size }]);
   const sessions = accepted.files as Array<{ name: string; url: string }> | undefined;
   const prefix = accepted.prefix;

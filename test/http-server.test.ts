@@ -3,9 +3,10 @@
 //
 // The server over Streamable HTTP: the shape a remote connector adds by
 // URL. One listener, a session per client, each session a server of its
-// own; a read-only server offers no tool that writes; a request naming no
-// session and carrying no initialize is refused without building anything;
-// the health path answers the proxy.
+// own, offering the code search tools and none that writes (the transport
+// still passes `readOnly`, which the server now only remarks on); a request
+// naming no session and carrying no initialize is refused without building
+// anything; the health path answers the proxy.
 
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,20 +26,13 @@ const { API_KEY_ENV, configureHosted, hostedSettingsFromFlags } = await import("
 const { serveHttp } = await import("../src/mcp/http.js");
 type HttpServed = Awaited<ReturnType<typeof serveHttp>>;
 
-const DATA_DB = "lab";
-const TRANS = "trans";
 /** The code an unknown session is answered with: the SDK transport's own. */
 const SESSION_NOT_FOUND_CODE = -32001;
 
 function platform(): Platform {
   return scriptPlatform({
-    databases: () => [200, { databases: [{ name: "testdb", state: "registered" }, { name: DATA_DB, state: "registered" }] }],
-    list_tables: (_body, request) => (request.path.endsWith(`/${DATA_DB}`) ? [200, [TRANS]] : [200, ["chunks"]]),
-    schema: () => [200, [{ name: "trans_id", nullable: true, type: "i64" }, { name: "amount", nullable: true, type: "f64" }]],
+    list_tables: () => [200, ["chunks"]],
     table_card: (body) => [404, { error: `no lean card for table ${String(body?.table)}` }],
-    hydrate: () => [404, { error: "no job" }],
-    query_sql: () => [200, [{ n: 3 }]],
-    validate: () => [200, { valid: true, check: "aggregate" }],
   });
 }
 
@@ -109,7 +103,7 @@ describe("the server over Streamable HTTP, read-only", () => {
     }
   });
 
-  it("opens a session per client, offers tables and the query tools but nothing that writes, and runs a statement over a database", async () => {
+  it("opens a session per client, and offers the code search tools and nothing that writes", async () => {
     const one = await connect(url);
     const two = await connect(url);
     expect(served.sessions()).toBe(2);
@@ -117,20 +111,8 @@ describe("the server over Streamable HTTP, read-only", () => {
     expect(one.transport.sessionId).not.toBe(two.transport.sessionId);
 
     const { tools } = await one.client.listTools();
-    const names = tools.map((t) => t.name);
-    expect(names).toContain("tables");
-    expect(names).toContain("sql");
-    expect(names).toContain("search");
-    expect(names).not.toContain("ask");
-    expect(names).not.toContain("hydrate");
-    expect(names).not.toContain("hydrate_status");
-    expect(names).not.toContain("hydrate_cancel");
-    expect(one.client.getInstructions()).toContain("- tables - the databases of this Infino account");
-    expect(one.client.getInstructions()).not.toContain("- hydrate -");
-
-    const result = (await one.client.callTool({ name: "sql", arguments: { database: DATA_DB, query: `SELECT COUNT(*) AS n FROM ${TRANS}` } })) as { content: Array<{ text: string }>; isError?: boolean };
-    expect(result.isError).toBeFalsy();
-    expect(JSON.parse(result.content[0].text)).toMatchObject({ rows: [{ n: 3 }], database: DATA_DB, index: "platform" });
+    expect(tools.map((t) => t.name).sort()).toEqual(["find", "read", "search", "sql"]);
+    expect(tools.every((t) => t.annotations?.readOnlyHint === true)).toBe(true);
 
     await one.transport.terminateSession();
     expect(served.sessions()).toBe(1);

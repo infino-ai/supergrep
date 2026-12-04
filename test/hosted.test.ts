@@ -76,18 +76,6 @@ const json = (body: unknown, headers: Record<string, string> = {}): Scripted => 
 
 const bodyJson = (call: Recorded): Record<string, unknown> => JSON.parse(call.body as string) as Record<string, unknown>;
 
-describe("joinKeys", () => {
-  it("posts the tables and returns the platform's keys", async () => {
-    const answer = { joins: [{ from_table: "logs", from_column: "instance_id", to_table: "issues", to_column: "instance_id", predicate: "logs.instance_id = issues.instance_id", inclusion: 1, coverage: 0.6, verified: true }], pairs: 1, counted: 1, model_tokens: 0 };
-    const { db, calls } = client([json(answer)]);
-    const keys = await db.joinKeys(["logs", "issues"]);
-    expect(keys).toEqual(answer);
-    expect(calls[0].method).toBe("POST");
-    expect(new URL(calls[0].url).pathname).toBe("/v1/join_keys/cx");
-    expect(bodyJson(calls[0])).toEqual({ tables: ["logs", "issues"] });
-  });
-});
-
 describe("graphExpand", () => {
   it("sends what was searched beside the rows, and nothing for it when nothing was", async () => {
     const { db, calls } = client([json({ connected: [], seeds: 0 }), json({ connected: [], seeds: 0 })]);
@@ -96,59 +84,6 @@ describe("graphExpand", () => {
     expect(bodyJson(calls[0])).toEqual({ table_name: "docs", rows: [{ _id: "1" }], query: "change of control", statement: "SELECT 1" });
     await db.graphExpand("docs", [{ _id: "1" }]);
     expect(bodyJson(calls[1])).toEqual({ table_name: "docs", rows: [{ _id: "1" }] });
-  });
-});
-
-describe("graphFacts", () => {
-  it("posts the statement and returns the facts' rows", async () => {
-    const answer = { rows: [{ subject: "Acme Corp", relation: "must repay", object: "$50,000" }] };
-    const { db, calls } = client([json(answer)]);
-    const sql = "SELECT subject, relation, object FROM facts WHERE subject_node = 'acme'";
-    expect(await db.graphFacts(sql)).toEqual(answer);
-    expect(calls[0].method).toBe("POST");
-    expect(new URL(calls[0].url).pathname).toBe("/v1/graph_facts/cx");
-    expect(bodyJson(calls[0])).toEqual({ sql });
-  });
-});
-
-describe("page", () => {
-  it("posts the row's table, document and page and returns the platform's image", async () => {
-    const answer = { media_type: "image/jpeg", data: "/9j/2Q==", width: 1350, height: 1803 };
-    const { db, calls } = client([json(answer)]);
-    const image = await db.page("officeqa", "cs-1991", 17);
-    expect(image).toEqual(answer);
-    expect(calls[0].method).toBe("POST");
-    expect(new URL(calls[0].url).pathname).toBe("/v1/page/cx");
-    expect(bodyJson(calls[0])).toEqual({ table: "officeqa", document: "cs-1991", page: 17 });
-  });
-
-  it("surfaces the platform's refusal of a drawn page as an error", async () => {
-    const { db } = client([{ status: 422, body: "page: a.pdf: page 2 holds no scanned image" }]);
-    await expect(db.page("officeqa", "a", 2)).rejects.toThrow(/holds no scanned image/);
-  });
-});
-
-describe("webFetch", () => {
-  it("posts the page's address and offset and returns the platform's text", async () => {
-    const answer = {
-      url: "https://fred.stlouisfed.org/data/PPIACO",
-      content_type: "text/plain",
-      text: "1960-01-01 31.7",
-      offset: 0,
-      total_chars: 15,
-      next_offset: null,
-    };
-    const { db, calls } = client([json(answer)]);
-    const page = await db.webFetch("https://fred.stlouisfed.org/data/PPIACO", 0);
-    expect(page).toEqual(answer);
-    expect(calls[0].method).toBe("POST");
-    expect(new URL(calls[0].url).pathname).toBe("/v1/fetch/cx");
-    expect(bodyJson(calls[0])).toEqual({ url: "https://fred.stlouisfed.org/data/PPIACO", offset: 0 });
-  });
-
-  it("surfaces the platform's refusal of an address inside as an error", async () => {
-    const { db } = client([{ status: 403, body: "fetch: 169.254.169.254 is not on the public internet" }]);
-    await expect(db.webFetch("http://169.254.169.254/", 0)).rejects.toThrow(/not on the public internet/);
   });
 });
 
@@ -306,14 +241,6 @@ describe("request shapes", () => {
     expect(calls[0].method).toBe("POST");
     expect(calls[0].body).toBeUndefined();
     expect(calls[0].headers).not.toHaveProperty("content-type");
-  });
-
-  it("schema posts {table_name} and returns the descriptors as they came", async () => {
-    const descriptors = [{ name: "path", type: "large_utf8", nullable: false }];
-    const { db, calls } = client([json(descriptors)]);
-    expect(await db.schema("chunks")).toEqual(descriptors);
-    expect(calls[0].url).toBe("https://api.example.test/v1/schema/cx");
-    expect(bodyJson(calls[0])).toEqual({ table_name: "chunks" });
   });
 
   it("appendIpc posts the bytes untouched as an Arrow stream with ?table=", async () => {
@@ -531,15 +458,15 @@ describe("a client's deadline", () => {
   it("abandons a call in flight at the deadline, long before the call's own timeout", async () => {
     const t0 = Date.now();
     const db = new HostedDb({ ...target, apiKey: KEY }, { fetch: hanging, timeoutMs: 60_000, deadlineMs: t0 + 30 });
-    const err = await db.schema("t").catch((e: unknown) => e);
-    expect(err).toMatchObject({ status: 0, op: "schema", pastDeadline: true });
+    const err = await db.listTables().catch((e: unknown) => e);
+    expect(err).toMatchObject({ status: 0, op: "list_tables", pastDeadline: true });
     expect((err as Error).message).toMatch(/no answer before this client's deadline/);
     expect(Date.now() - t0).toBeLessThan(1000);
-    expect(db.lastCall()).toMatchObject({ op: "schema", status: 0 });
+    expect(db.lastCall()).toMatchObject({ op: "list_tables", status: 0 });
     // The same hang on a client with no deadline is the call's own timeout,
     // and says so.
     const plain = new HostedDb({ ...target, apiKey: KEY }, { fetch: hanging, timeoutMs: 20 });
-    const own = await plain.schema("t").catch((e: unknown) => e);
+    const own = await plain.listTables().catch((e: unknown) => e);
     expect(own).toMatchObject({ status: 0, pastDeadline: false });
     expect((own as Error).message).toMatch(/no response within 20 ms/);
   });
@@ -571,9 +498,9 @@ describe("a client's deadline", () => {
 
   it("leaves a call that fails on its own as it was: not past the deadline", async () => {
     const { db } = client([{ status: 404, body: "no such table" }], { deadlineMs: Date.now() + 60_000 });
-    const err = await db.schema("gone").catch((e: unknown) => e);
+    const err = await db.listTables().catch((e: unknown) => e);
     expect(err).toMatchObject({ status: 404, pastDeadline: false });
-    expect((err as Error).message).toBe("schema: server returned 404: no such table");
+    expect((err as Error).message).toBe("list_tables: server returned 404: no such table");
   });
 });
 
@@ -799,7 +726,7 @@ describe("reads that ask for a rerank", () => {
     expect(bodyJson(calls[0]).rerank).toEqual({ question: "q" });
     expect(bodyJson(calls[1]).rerank).toBeUndefined();
     // Remembered: the next read does not ask again.
-    await db.bm25Search("t", "body", "x", 5, [], { question: "q", k: 5 });
+    await db.hybridSearch("t", "body", "emb", "x", 5, [], { question: "q", k: 5 });
     expect(calls).toHaveLength(3);
     expect(bodyJson(calls[2]).rerank).toBeUndefined();
   });
@@ -831,8 +758,7 @@ describe("reads that ask for a rerank", () => {
     expect(bodyJson(calls[0]).rerank).toEqual({ question: "q", k: 500 });
     expect(bodyJson(calls[1]).rerank).toEqual({ question: "q" });
     // Not remembered as "no rerank": the next read still asks.
-    expect(db.reranksOnRead).toBe(true);
-    await db.bm25Search("t", "body", "x", 5, [], { question: "q", k: 5 });
+    await db.hybridSearch("t", "body", "emb", "x", 5, [], { question: "q", k: 5 });
     expect(bodyJson(calls[2]).rerank).toEqual({ question: "q", k: 5 });
   });
 
@@ -842,11 +768,14 @@ describe("reads that ask for a rerank", () => {
       body: JSON.stringify({ message: "unknown field `rerank`, expected one of `query`, `validate`" }),
       headers: { "content-type": "application/json" },
     };
-    const { db, calls } = client([refused, refused, json([{ id: 1 }])]);
+    const { db, calls } = client([refused, refused, json([{ id: 1 }]), json([{ id: 1 }])]);
     const first = await db.querySqlChecked("SELECT id FROM t", { rerank: { question: "q", k: 5 } });
     expect(first.rows).toEqual([{ id: 1 }]);
     expect(calls.map((c) => bodyJson(c).rerank)).toEqual([{ question: "q", k: 5 }, { question: "q" }, undefined]);
-    expect(db.reranksOnRead).toBe(false);
+    // Off from here on: the next read asks for none.
+    await db.querySqlChecked("SELECT id FROM t", { rerank: { question: "q", k: 5 } });
+    expect(calls).toHaveLength(4);
+    expect(bodyJson(calls[3]).rerank).toBeUndefined();
   });
 
   it("let any other refusal stand", async () => {

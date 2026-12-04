@@ -18,7 +18,10 @@
 // was remembered on it, as they read its tables.
 
 import type { HostedCallInfo, HostedDb, RowRecord } from "./hosted.js";
-import { SNIPPET_CHARS } from "./table-shape.js";
+
+/** The most characters of a recalled row's question or content a hit
+ * carries: the cap a row's text snippet always had. */
+export const SNIPPET_CHARS = 3_000;
 
 /** A turn's question and its final answer. */
 export const MEMORY_KIND_ANSWER = "answer";

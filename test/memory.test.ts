@@ -7,8 +7,7 @@
 
 import { describe, expect, it } from "vitest";
 import { HostedDb } from "../src/core/hosted.js";
-import { MEMORY_HITS, MEMORY_KIND_ANSWER, MEMORY_KIND_FILE, MEMORY_NOTE, memoryHit, recallMemory, rememberRows, type MemoryRow } from "../src/core/memory.js";
-import { SNIPPET_CHARS } from "../src/core/table-shape.js";
+import { MEMORY_HITS, MEMORY_KIND_ANSWER, MEMORY_KIND_FILE, MEMORY_NOTE, SNIPPET_CHARS, memoryHit, recallMemory, rememberRows, type MemoryRow } from "../src/core/memory.js";
 
 interface Recorded {
   url: string;
