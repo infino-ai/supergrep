@@ -9,7 +9,7 @@
 
 import { appendFileSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { jsonify, hostedTelemetry, type CallTelemetry, type FindResult, type RowFindResult, type RowHit, type RowSearchResult, type SearchResult } from "./searcher.js";
+import { jsonify, hostedTelemetry, type CallTelemetry, type FindResult, type SearchResult } from "./searcher.js";
 import type { HostedDb } from "./hosted.js";
 
 /** Rough tokens-per-char - the standard heuristic for English + code. Kept
@@ -40,7 +40,7 @@ export const receiptEnabled = (): boolean =>
 export interface UsageEntry {
   ts: string;
   /** The tool as the model saw it. */
-  tool: "find" | "search" | "sql" | "read" | "card";
+  tool: "find" | "search" | "sql" | "read";
   query: string;
   returnedTokens: number;
   /** search only: whole-file size of the distinct files the hits came from. */
@@ -51,12 +51,6 @@ export interface UsageEntry {
   hits?: Array<{ path: string; startLine: number; endLine: number }>;
   /** find only: matching lines across the repo, before the limit. */
   matches?: number;
-  /** search and find over the rows of a hosted table of another shape (the
-   * MCP server's CX_REMOTE_SEARCH against a table that is not the chunks
-   * table): the table, so a reader of the ledger knows `hits` are its rows -
-   * each row's key where a chunk's path goes, and no line span - and not
-   * places in a repository. */
-  table?: string;
   /** sql only. */
   rows?: number;
   /** sql only: a truncated preview of the returned rows (the answer itself). */
@@ -128,58 +122,16 @@ export function findEntry(result: FindResult, counted = false, rendered?: string
   };
 }
 
-/** The line span recorded for a row: a row has no lines, and 0 is never a
- * line number, so it reads as "none" rather than as line zero. */
-const NO_LINE = 0;
-
-/** A row hit as the ledger records a place: its key stands where a chunk's
- * path does, since it is what a reader would look the row up by. */
-const rowPlace = (hit: RowHit, key: string) => ({ path: String(hit[key] ?? ""), startLine: NO_LINE, endLine: NO_LINE });
-
-/** A search over a hosted table's rows: what it cost is the hits serialized,
- * since a row hit has no single content cell, and what it points at is each
- * row's key. No whole-file counterfactual - the rows came from no file. The
- * platform's metered tokens ride on the entry through `withPlatform`, as
- * they do for a hosted chunks search. */
-export function rowSearchEntry(result: RowSearchResult): UsageEntry {
-  return {
-    ts: new Date().toISOString(),
-    tool: "search",
-    query: result.query,
-    returnedTokens: estTokens(jsonify(result.hits)),
-    ranking: result.ranking,
-    hits: result.hits.map((h) => rowPlace(h, result.key)),
-    table: result.table,
-  };
-}
-
-/** A find over a hosted table's rows: the matches serialized, each row's key
- * as its place, and the table-wide total as `matches` - the count is what
- * was counted, as it is for lines. */
-export function rowFindEntry(result: RowFindResult): UsageEntry {
-  return {
-    ts: new Date().toISOString(),
-    tool: "find",
-    query: result.query,
-    returnedTokens: estTokens(jsonify(result.matches)),
-    hits: result.matches.map((h) => rowPlace(h, result.key)),
-    matches: result.total,
-    table: result.table,
-  };
-}
-
 /** A read returns the numbered lines of the files named, so what it cost is
  * those lines, and what it points at is each file's span. The files are the
- * query, since a read has no other. `table` is set for the documents of a
- * hosted table of rows, as it is for a search or find over one. */
-export function readEntry(files: ReadonlyArray<{ path: string; from: number; to: number; lines: string }>, table?: string): UsageEntry {
+ * query, since a read has no other. */
+export function readEntry(files: ReadonlyArray<{ path: string; from: number; to: number; lines: string }>): UsageEntry {
   return {
     ts: new Date().toISOString(),
     tool: "read",
     query: files.map((f) => f.path).join(", "),
     returnedTokens: files.reduce((n, f) => n + estTokens(f.lines), 0),
     hits: files.map((f) => ({ path: f.path, startLine: f.from, endLine: f.to })),
-    ...(table !== undefined ? { table } : {}),
   };
 }
 
@@ -194,19 +146,6 @@ export function sqlEntry(query: string, rows: Array<Record<string, unknown>>): U
     returnedTokens: estTokens(serialized),
     rows: rows.length,
     rowsPreview: serialized.length > ROWS_PREVIEW_CAP ? serialized.slice(0, ROWS_PREVIEW_CAP) + "..." : serialized,
-  };
-}
-
-/** A card call returns the table's description, so what it cost the caller
- * is that serialized. It retrieves no code, so it records no places and no
- * rows: a card is not a hit, and counting it as one would put a saving on
- * the receipt that no file backs. */
-export function cardEntry(card: Record<string, unknown>): UsageEntry {
-  return {
-    ts: new Date().toISOString(),
-    tool: "card",
-    query: String(card.table ?? ""),
-    returnedTokens: estTokens(jsonify(card)),
   };
 }
 
@@ -225,9 +164,9 @@ export function withPlatform(entry: UsageEntry, source: { hosted?: HostedDb }): 
  * platform figures: the call that answered (captured with `callTelemetry`
  * the moment it resolved, before any other await, so a concurrent tool call
  * cannot have replaced the client's last call) and any made beside it
- * through a client of its own - the `sql` verdict, a memory recall. Several
- * platform reads, one ledger line, so the charge shows them all. Undefined
- * calls are skipped. */
+ * through a client of its own - the `sql` verdict, a graph expansion.
+ * Several platform reads, one ledger line, so the charge shows them all.
+ * Undefined calls are skipped. */
 export function withCalls(entry: UsageEntry, ...calls: Array<CallTelemetry | undefined>): UsageEntry {
   const sum = (a: number | undefined, b: number | undefined) => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0));
   for (const call of calls) {
@@ -246,14 +185,6 @@ export function withCalls(entry: UsageEntry, ...calls: Array<CallTelemetry | und
   return entry;
 }
 
-/** `entry` with what a result's recalled memory (core/memory.ts) adds to
- * the tokens the caller reads: the receipt, the session total and `cx usage`
- * then count everything the model received. A no-op without memory. */
-export function withMemoryTokens(entry: UsageEntry, memory: unknown): UsageEntry {
-  if (memory) entry.returnedTokens += estTokens(jsonify(memory));
-  return entry;
-}
-
 // --- the one-line receipt ----------------------------------------------------
 
 /** 1203 -> "1.2k", 300 -> "300". */
@@ -267,11 +198,7 @@ const plural = (n: number, one: string, many: string): string => `${n} ${n === 1
  * Mutates and appends the running total when a session is supplied. */
 export function formatReceipt(entry: UsageEntry, session?: SessionUsage): string {
   const parts: string[] = [];
-  if (entry.table !== undefined && (entry.tool === "search" || entry.tool === "find")) {
-    // Rows of a hosted table: there are no files to count, and a find's
-    // count is the table-wide total, as it is the repo-wide one for lines.
-    parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ${plural(entry.matches ?? entry.hits?.length ?? 0, "row", "rows")}`);
-  } else if (entry.tool === "search") {
+  if (entry.tool === "search") {
     const hits = entry.hits ?? [];
     const files = new Set(hits.map((h) => h.path)).size;
     // Just what was returned - no "vs whole file" counterfactual here: it's an
@@ -287,8 +214,7 @@ export function formatReceipt(entry: UsageEntry, session?: SessionUsage): string
     parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ${plural(entry.matches ?? hits.length, "match", "matches")} / ${plural(files, "file", "files")}`);
   } else if (entry.tool === "read") {
     const files = new Set((entry.hits ?? []).map((h) => h.path)).size;
-    const counted = entry.table !== undefined ? plural(files, "document", "documents") : plural(files, "file", "files");
-    parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ${counted}`);
+    parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ${plural(files, "file", "files")}`);
   } else {
     parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ${plural(entry.rows ?? 0, "row", "rows")}`);
   }

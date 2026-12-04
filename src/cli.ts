@@ -18,8 +18,7 @@ import { Command, Option } from "commander";
 import { indexCmd, type IndexCmdOptions } from "./commands/index-cmd.js";
 import { EXIT_INDEX_BUSY, IndexBusyError } from "./core/index-lock.js";
 import { installCmd, type InstallCmdOptions } from "./commands/install-cmd.js";
-import { PLAYBOOK_ENV } from "./core/playbook.js";
-import { HOOK_MEMORY, HOOK_MEMORY_SEND, hookCmd, type HookCmdOptions } from "./commands/hook-cmd.js";
+import { hookCmd, type HookCmdOptions } from "./commands/hook-cmd.js";
 import { loginCmd, type LoginCmdOptions } from "./commands/login-cmd.js";
 import { findCmd, searchCmd, sqlCmd, statusCmd, usageCmd } from "./commands/query-cmds.js";
 import { savingsCmd } from "./commands/savings-cmd.js";
@@ -264,14 +263,15 @@ hostedOptions(
   .option("--http <port>", "serve over Streamable HTTP on this port instead of stdio - one URL any MCP client adds as a remote connector - behind a TLS proxy")
   .option("--http-host <host>", `the address --http binds (default ${DEFAULT_HTTP_HOST}, loopback)`)
   .option("--http-path <path>", `the URL path --http serves MCP at (default ${DEFAULT_HTTP_PATH})`)
-  .option("--read-only", "offer no tool that writes - no hydrate, no hydrate_cancel (or CX_READ_ONLY=1): for a URL shared with no sign-in")
   .option("--sign-in <url>", "with --http: every call carries an Infino account's key, and a call with none is told to sign in at <url>, the OAuth resource metadata; --db then names the platform alone")
-  .option("--playbook <file>", "a playbook of learned bullets (core/playbook.ts): its outer bullets join the instructions (or CX_PLAYBOOK)")
+  // Removed with the settings they were flags for (CX_READ_ONLY,
+  // CX_PLAYBOOK), and still parsed so the server answers them as it answers
+  // those settings (core/moved.ts) rather than as an unknown option.
+  .addOption(new Option("--read-only").hideHelp())
+  .addOption(new Option("--playbook <file>").hideHelp())
   .action(async (opts: { path?: string; http?: string; httpHost?: string; httpPath?: string; readOnly?: boolean; playbook?: string } & HostedFlags) => {
     applyHosted(opts, resolveRoot(opts.path));
-    // The flag is the env var, so one reading (`configuredPlaybook`) serves
-    // the server however it was started.
-    if (opts.playbook) process.env[PLAYBOOK_ENV] = resolve(opts.playbook);
+    if (opts.playbook) process.env.CX_PLAYBOOK = resolve(opts.playbook);
     const readOnly = opts.readOnly ? { readOnly: true } : {};
     if (opts.http !== undefined) {
       const port = Number(opts.http);
@@ -296,28 +296,17 @@ hostedOptions(
     .command("hook")
     .description(
       "(run by Claude Code) a hook `cx install` wrote: " +
-        "`hook answer-figures` sends the model back once to compute with sql any figure of its final answer that no tool result holds; " +
-        "`hook memory` writes the turn's question, final answer and the files the model wrote to the --db database's memory",
+        "`hook answer-figures` sends the model back once to compute with sql any figure of its final answer that no tool result holds",
     )
-    .argument("<event>", "which hook: answer-figures | memory")
+    .argument("<event>", "which hook: answer-figures")
     // Accepted and ignored: a hook entry an earlier install wrote may still
-    // pass them, and the event it names now exits quietly (hookCmd).
+    // pass them (the platform flags among them, which the removed memory
+    // hook carried), and the event it names now exits quietly (hookCmd).
     .addOption(new Option("--chunk <i>").hideHelp())
     .addOption(new Option("--chunks <n>").hideHelp())
-    .option("--server <name>", "answer-figures, memory: the server this install's Stop entry belongs to")
-    .option("--rows-file <path>", "(internal) memory-send: the rows the memory hook left to send"),
+    .addOption(new Option("--rows-file <path>").hideHelp())
+    .option("--server <name>", "answer-figures: the server this install's Stop entry belongs to"),
 ).action(async (event: string, opts: HookCmdOptions & HostedFlags) => {
-  // Only memory talks to the platform; the other hooks read the transcript
-  // alone and must not fail on a flag they have no use for. A platform it
-  // cannot name (no key, say) costs the turn its memory, never the stop.
-  if (event === HOOK_MEMORY || event === HOOK_MEMORY_SEND) {
-    try {
-      applyHosted(opts, resolveRoot());
-    } catch (err) {
-      console.error(`code-context: memory not written: ${(err as Error).message}`);
-      return;
-    }
-  }
   await hookCmd(event, opts);
 });
 

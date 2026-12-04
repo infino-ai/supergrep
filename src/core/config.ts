@@ -312,16 +312,14 @@ export function databaseOverride(env: NodeJS.ProcessEnv = process.env): string |
 /** Whether this checkout leaves the platform database alone
  * (CX_PLATFORM_READ_ONLY): the local index is built and synced as always,
  * and nothing is loaded into, or deleted from, the platform's chunks table,
- * which the MCP `search` tool still reads; no database is registered; and the
- * memory hooks write nothing.
+ * which the MCP `search` tool still reads; and no database is registered.
  *
  * Unset, it is on when CX_DATABASE named the stored account's database, and
  * off otherwise (no platform, or a database `--db` named, where CX_DATABASE
  * is not read). A checkout naming a shared index - one repository's default
  * branch - reads it: with no local record of the platform table, its first
- * build would drop that table and load it again from this checkout's tree,
- * and its memory would be recalled by every other checkout. Whatever keeps
- * the shared index current sets CX_PLATFORM_READ_ONLY=0. */
+ * build would drop that table and load it again from this checkout's tree.
+ * Whatever keeps the shared index current sets CX_PLATFORM_READ_ONLY=0. */
 export const PLATFORM_READ_ONLY_ENV = "CX_PLATFORM_READ_ONLY";
 export function platformReadOnly(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = (env[PLATFORM_READ_ONLY_ENV] ?? "").trim().toLowerCase();
@@ -338,175 +336,31 @@ export function autoSyncEnabled(): boolean {
   return !OFF_VALUES.includes((process.env.CX_AUTO_SYNC ?? "").toLowerCase());
 }
 
-/** The switch for memory (core/memory.ts), and the value `cx install` sets it
- * to on the server entry it writes beside the memory hook. */
-export const MEMORY_ENV = "CX_MEMORY";
-export const MEMORY_ON = "1";
-
-/** Whether the MCP server recalls the database's memory beside the
- * platform's searches (CX_MEMORY, default off). On only where `cx install`
- * wrote the memory hook, so a server that never wrote memory never reads
- * any: a database shared by several people never shows one person
- * another's turns unless it was set up to. */
-export function memoryEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return ON_VALUES.includes((env[MEMORY_ENV] ?? "").toLowerCase());
-}
-
-/** Whether the MCP server offers the platform's own API routes as tools the
- * model calls itself (CX_API_TOOLS, default off): `table_card`, `validate`
- * and `cite`. On, `sql` hands back rows alone - no card in its text, no
- * verdict on its result - so the model reads the table's shape, checks a
- * result against the question, and checks its answer's citations by
- * choosing to, the way a caller driving its own retrieval against the
- * platform would. Off by default: the card and the verdict ride inside
- * `sql`, because a check the model may call is a check it often declines. */
+/** Whether the MCP server offers the platform's citation pass as a tool the
+ * model calls itself (CX_API_TOOLS, default off): `cite`, which checks an
+ * answer's citations against the index, on a server with an account. */
 export function apiToolsEnabled(): boolean {
   return ON_VALUES.includes((process.env.CX_API_TOOLS ?? "").toLowerCase());
 }
 
-/** Whether the MCP server offers no tool that writes (CX_READ_ONLY, default
- * off): `hydrate` and `hydrate_cancel` are then neither registered nor named
- * in the instructions. The shape of a server shared through one URL with no
- * sign-in - a public connector over public data - where a write would be
- * anyone's. The `--read-only` flag of `cx mcp` sets the same thing. */
-export function readOnlyEnabled(): boolean {
-  return ON_VALUES.includes((process.env.CX_READ_ONLY ?? "").toLowerCase());
-}
-
-/** How much of the account a server with a platform reaches
- * (CX_ACCOUNT_DATA):
- * - `account` (the default): every database the key may see, through the
- *   `tables` and `hydrate` tools and the `database` argument of the query
- *   tools.
- * - `database`: its own database only - every table in it, joins between
- *   them - and none of the account's other databases.
- * - `table`: the one table it was started for (CX_TABLE, or the code
- *   index's) and nothing else of its database: the other tables are not
- *   described, `join_keys` is not offered, and a `sql` statement that names
- *   one, bare or qualified (`hr.payroll`, `"public"."payroll"`), is refused.
- *   The database's tables are listed for every statement, so a table made a
- *   moment ago is refused too.
- * Whatever the key could see beyond that, the server does not reach. */
-export type AccountDataScope = "account" | "database" | "table";
-
-/** The scope CX_ACCOUNT_DATA names. `1`/`true`/`yes`/`on` read as `account`
- * and `0`/`false`/`no`/`off` as `database`, the switch's first two states.
- * Any other value stops the server at startup rather than serving more than
- * was meant. */
-export function accountDataScope(env: NodeJS.ProcessEnv = process.env): AccountDataScope {
-  const value = (env.CX_ACCOUNT_DATA ?? "").trim().toLowerCase();
-  if (value === "" || value === "account" || value === "on" || ON_VALUES.includes(value)) return "account";
-  if (value === "database" || value === "off" || OFF_VALUES.includes(value)) return "database";
-  if (value === "table") return "table";
-  throw new Error(`CX_ACCOUNT_DATA=${value} is not a scope: account, database or table`);
-}
-
-/** Hosted tables beside the primary that `sql` may join (CX_SIBLING_TABLES,
- * comma-separated, default none). Named, the server reads each one's schema
- * at startup and puts it in the sql tool's text with the primary's, and
- * every sql statement runs on the platform, where a JOIN across them is one
- * call - the local index holds the primary table alone. Built 2026-09-24
- * for a demo corpus of code, issues and test logs (the owner: "cross corpus
- * questions that would need joins to work well so we can show a competitive
- * advantage"). */
-export function siblingTables(): string[] {
-  return (process.env.CX_SIBLING_TABLES ?? "")
-    .split(",")
-    .map((name) => name.trim())
-    .filter(Boolean);
-}
-
-/** What the model is told about the siblings beyond their columns - the
- * keys that join them, in the deployment's words (CX_SIBLING_NOTES). The
- * schema says what the columns are; only the corpus knows which ones match. */
-export function siblingNotes(): string {
-  return (process.env.CX_SIBLING_NOTES ?? "").trim();
-}
-/** The variable that gives a run the platform's web page reads. */
-const WEB_FETCH_ENV = "CX_WEB_FETCH";
-
-/** Whether the MCP server offers `web_fetch` (CX_WEB_FETCH, default off): the
- * platform reads a web page a search named - a published series the database
- * does not hold - and hands back its text. On where the deployment gives a
- * run the web; the read itself runs on the platform, which reads only the
- * public internet. */
-export function webFetchEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return ON_VALUES.includes((env[WEB_FETCH_ENV] ?? "").toLowerCase());
-}
-
-/** The card tiers the platform serves, the lean one first: the card every
- * swept table has, and the one a missing richer card falls back to. */
-export const CARD_TIERS = ["lean", "enriched"] as const;
-export type CardTierName = (typeof CARD_TIERS)[number];
-export const LEAN_CARD_TIER: CardTierName = CARD_TIERS[0];
-/** The tier the outer model's `sql` text folds in when nothing says
- * otherwise: the enriched card, or the lean one where a table has no
- * enriched card yet (fetchCard). The owner, 2026-10-01, on the measurement
- * at CARD_TIER in the MCP server: "lean card for inner loop and enriched
- * card for outer loop". */
-export const DEFAULT_CARD_TIER: CardTierName = CARD_TIERS[1];
-
-/** The card tier the `sql` text folds in (CX_CARD_TIER, default enriched):
- * the enriched card - the lean one plus the model-written semantic layer,
- * the dataset's description and each column's meaning, synonyms and format
- * - or the lean card alone: schema, statistics, samples and the decoded
- * codes. A name that is not a tier folds in the default, and `onNote` hears
- * why. */
-export function configuredCardTier(onNote?: (line: string) => void): CardTierName {
-  const name = (process.env.CX_CARD_TIER ?? "").trim();
-  if (name === "") return DEFAULT_CARD_TIER;
-  const tier = CARD_TIERS.find((t) => t === name);
-  if (tier) return tier;
-  onNote?.(`CX_CARD_TIER=${name} is not a card tier (${CARD_TIERS.join("|")}); folding in the ${DEFAULT_CARD_TIER} card`);
-  return DEFAULT_CARD_TIER;
-}
-
 /** The table this client builds when nothing overrides the name: the one
- * table a process owns. A process whose `CX_TABLE` names anything else is a
- * search-only process over a table something else loaded (see TABLE), and
- * the MCP server refuses to build or sync against it on its own. */
+ * table a process owns. */
 export const DEFAULT_TABLE = "chunks";
 
-/** The one table every tool reads. Stable across index stages: the staged
- * (keyword-only) build and the final (hybrid) build use the same name, so
- * SQL written against `chunks` keeps working as vectors arrive.
+/** The one table every tool reads: the code index's, here and on the
+ * platform. Stable across index stages: the staged (keyword-only) build and
+ * the final (hybrid) build use the same name, so SQL written against
+ * `chunks` keeps working as vectors arrive.
  *
- * `CX_TABLE` overrides it, which is how a second corpus is reached on a
- * database that already holds one. A hydrate job loaded the OpenSearch
- * checkout into `chunks_opensearch` on the same database as the infino
- * corpus, because a second DATABASE needs provisioning this key cannot do;
- * the table name is therefore the only thing that distinguishes them. Every
- * reader derives from this constant — including the tool text, which
- * interpolates it rather than writing "chunks" — so the override reaches the
- * SQL examples the model is shown as well as the queries the client runs.
- *
- * Unset it and nothing changes. Set it and remember that `cx index` DROPS and
- * recreates whatever it names, so it belongs on a search-only process: the
- * MCP server never auto-builds or auto-syncs a table the override names, only
- * an explicit `cx index` does. */
+ * `CX_TABLE` names the code index's table something else. Every reader
+ * derives from this constant, the tool text included, so the override
+ * reaches the SQL examples the model is shown as well as the queries the
+ * client runs. `cx index` DROPS and recreates whatever it names on the
+ * platform, and the MCP server never auto-builds or auto-syncs a platform
+ * table the override names: only an explicit `cx index` does. A name the
+ * local index does not hold is not the code index's, and the MCP server
+ * will not start over it with a platform (core/moved.ts). */
 export const TABLE = process.env.CX_TABLE?.trim() || DEFAULT_TABLE;
-
-/** The table CX_TABLE names, or null when it names none. Over a local
- * database (CX_LOCAL_DB) a table is picked from the database's own when it
- * names none (mcp/server.ts, `localPrimaryTable`): the default `chunks` is
- * this client's code index, which such a database does not hold. */
-export const NAMED_TABLE = process.env.CX_TABLE?.trim() || null;
-
-/** The variable naming a local database for the MCP server to serve
- * (core/local-db.ts): a folder holding an Infino database that another
- * process writes - such as an agent's memory plugin, under its profile's
- * home - whose tables find, search, sql and read then run over on this
- * machine, with no account and no --db. CX_TABLE names the table the doors
- * read when a call names none; unset, `memory` when the database holds it,
- * else its first table (NAMED_TABLE). */
-export const LOCAL_DB_ENV = "CX_LOCAL_DB";
-
-/** The local database CX_LOCAL_DB names, as an absolute path, or null when
- * it names none. */
-export function localDatabasePath(env: NodeJS.ProcessEnv = process.env): string | null {
-  const raw = env[LOCAL_DB_ENV]?.trim();
-  return raw ? resolve(raw) : null;
-}
 
 /** Manifest file inside the index dir - the product's own record of what the
  * local index holds (the engine ignores foreign files in its catalog root). */

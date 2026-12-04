@@ -3,7 +3,7 @@
 //
 // The server over Streamable HTTP with sign-in: a call with no key, or one
 // the platform refuses, gets the 401 naming the resource metadata; a good
-// key opens a session that runs on that account, and is that key's alone.
+// key opens a session that is that key's alone.
 
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -124,25 +124,14 @@ describe("the server over Streamable HTTP with sign-in", () => {
     expect(() => hostedSettingsFromFlags({ signIn: METADATA_URL }, {}, () => GOOD_KEY, { accountRoot: "/tmp/r", storedAccount: () => ({ baseUrl: "https://p.example", uploadConsentAt: "2026-10-11" }) })).toThrow("--sign-in needs --db");
   });
 
-  it("opens a session on a good token, runs it on that account, and keeps it that token's", async () => {
+  it("opens a session on a good token, and keeps it that token's", async () => {
     const transport = new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${GOOD_KEY}` } } });
     const client = new Client({ name: "sign-in-test", version: "0" });
     await client.connect(transport);
     expect(served.sessions()).toBe(1);
+    // The tools that remain: code search, and nothing over the account's data.
     const names = (await client.listTools()).tools.map((t) => t.name);
-    expect(names).toContain("tables");
-    expect(names).toContain("sql");
-    expect(names).toContain("hydrate");
-    // This machine is the server's, not the caller's: hydrate reads none of its files.
-    const hydrate = (await client.listTools()).tools.find((t) => t.name === "hydrate")!;
-    expect((hydrate.inputSchema.properties as Record<string, { enum?: string[] }>).kind.enum).toEqual(["bucket", "prefix"]);
-    const local = (await client.callTool({ name: "hydrate", arguments: { database: DATA_DB, kind: "path", path: "/etc" } })) as { isError?: boolean };
-    expect(local.isError).toBe(true);
-    expect(scripted.sent.some((sent) => sent.op === "hydrate")).toBe(false);
-    const result = (await client.callTool({ name: "sql", arguments: { database: DATA_DB, query: `SELECT COUNT(*) AS n FROM ${TRANS}` } })) as { content: Array<{ text: string }>; isError?: boolean };
-    expect(result.isError).toBeFalsy();
-    expect(JSON.parse(result.content[0].text)).toMatchObject({ rows: [{ n: 3 }], database: DATA_DB });
-    expect(scripted.keysSeen).toEqual([GOOD_KEY]);
+    expect(names.sort()).toEqual(["find", "read", "search", "sql"]);
 
     // Another token on this session's id is not this session.
     const other = await fetch(url, {

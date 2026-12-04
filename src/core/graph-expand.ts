@@ -25,7 +25,9 @@
 // shown already, and how much of a result the section may add.
 
 import type { RowRecord } from "./hosted.js";
-import { ENGINE_ID_COLUMN } from "./table-shape.js";
+
+/** The engine's own row id: unique per row, on every table. */
+export const ENGINE_ID_COLUMN = "_id";
 
 /** Seeds one retrieval expands from: its first rows. Twenty is a search's
  * default k; a statement's hundred rows would seed a walk of everything. */

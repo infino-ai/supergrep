@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 //
-// The notices for what is moving to the Infino MCP server (core/moved.ts):
-// each setting and tool says so once on stderr, a server that sets none of
-// them says nothing new, and docs/plugins.md carries the same table.
+// What a server started with a removed setting does (core/moved.ts): one
+// that chose what the server served stops it with the setting and its
+// replacement in the Infino MCP server, before anything is asked of the
+// platform; one that only added to the code index is said in a line and the
+// server starts. A server that sets none says nothing, and docs/plugins.md
+// carries the same table.
 //
 // CX_TABLE naming a table that is not the code index is in
 // moved-table.test.ts: the variable is read when config.ts loads.
 
 import { readFileSync } from "node:fs";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { scriptPlatform, start, stop } from "./mcp-harness.js";
+import { scriptPlatform, start, stop, type Platform } from "./mcp-harness.js";
 
 // Read at module load and at startup, so set before the server is imported.
 delete process.env.CX_TABLE;
 delete process.env.CX_INDEX_DIR;
-delete process.env.CX_LOCAL_DB;
 process.env.CX_NO_EMBED = "1";
 
 const {
@@ -24,43 +26,40 @@ const {
   MOVED_MEMORY_HOOK,
   MOVED_SETTINGS,
   MOVED_TOOLS,
-  movedNotice,
+  checkRemovedSettings,
   movedSettingsSet,
-  noteMoved,
-  noteMovedSettings,
-  noteMovedTool,
+  removedHookNote,
+  removedNote,
+  removedRefusal,
 } = await import("../src/core/moved.js");
 const { API_KEY_ENV, configureHosted, hostedSettingsFromFlags } = await import("../src/core/config.js");
 
-/** The settings a process's environment alone decides. */
+/** The settings a process's environment alone decides, by what a server
+ * started with one does. */
 const ENV_SETTINGS = MOVED_SETTINGS.filter((s) => s.name !== "CX_TABLE");
-/** What marks a line as one of these notices. */
-const isNotice = (line: string) => line.includes("Infino MCP server") || line.includes("is being removed");
+const REFUSED = ENV_SETTINGS.filter((s) => s.startup === "refuse");
+const NOTED = ENV_SETTINGS.filter((s) => s.startup === "note");
+/** What marks a line as one about a removed setting. */
+const isRemoval = (line: string) => line.includes("was removed") || line.includes(DATA_SERVER_PACKAGE);
 
+for (const s of MOVED_SETTINGS) delete process.env[s.name];
 afterEach(() => {
   for (const s of MOVED_SETTINGS) delete process.env[s.name];
   vi.restoreAllMocks();
 });
 
-describe("the table of what moves", () => {
-  it("names a replacement in the Infino MCP server, or says there is none", () => {
-    for (const moved of [...MOVED_SETTINGS, ...MOVED_TOOLS, MOVED_DATABASE_ARGUMENT, MOVED_MEMORY_HOOK]) {
-      const notice = movedNotice(moved);
-      expect(notice).toContain(moved.name);
-      if (moved.replacement === null) expect(notice).toContain("with no replacement");
-      else {
-        expect(notice).toContain(DATA_SERVER_PACKAGE);
-        expect(notice).toContain(moved.replacement);
-        expect(moved.replacement).toMatch(/INFINO_|infino_/);
-      }
-      expect(notice).toContain("future release");
-    }
+describe("the table of what moved", () => {
+  it("stops a server for a setting that chose what it served, and only notes one that added to the code index", () => {
+    expect(MOVED_SETTINGS.filter((s) => s.startup === "refuse").map((s) => s.name)).toEqual(["CX_TABLE", "CX_LOCAL_DB", "CX_ACCOUNT_DATA", "CX_PLAYBOOK"]);
+    expect(NOTED.map((s) => s.name)).toEqual(["CX_READ_ONLY", "CX_WEB_FETCH", "CX_CARD_TIER", "CX_MEMORY", "CX_STARTUP_CACHE_SECS"]);
   });
 
   it("has no replacement for memory, the playbook, the card tier and the startup cache", () => {
-    const removed = MOVED_SETTINGS.filter((s) => s.replacement === null).map((s) => s.name);
-    expect(removed).toEqual(["CX_CARD_TIER", "CX_MEMORY", "CX_PLAYBOOK", "CX_STARTUP_CACHE_SECS"]);
+    expect(MOVED_SETTINGS.filter((s) => s.replacement === null).map((s) => s.name)).toEqual(["CX_CARD_TIER", "CX_MEMORY", "CX_PLAYBOOK", "CX_STARTUP_CACHE_SECS"]);
     expect(MOVED_MEMORY_HOOK.replacement).toBeNull();
+    for (const moved of [...MOVED_SETTINGS, ...MOVED_TOOLS, MOVED_DATABASE_ARGUMENT]) {
+      if (moved.replacement !== null) expect(moved.replacement, moved.name).toMatch(/INFINO_|infino_/);
+    }
   });
 
   it("is the table docs/plugins.md shows", () => {
@@ -76,59 +75,71 @@ describe("the table of what moves", () => {
   });
 });
 
-describe("a notice per setting, once per process", () => {
-  it("says nothing when no moving setting is set", () => {
+describe("a start held to the removed settings", () => {
+  it("says nothing, and starts, when none is set", () => {
     const lines: string[] = [];
-    noteMovedSettings({ CX_ROOT: "/repo", CX_INDEX_DIR: "/idx", CX_API_TOOLS: "1", CX_TABLE: "chunks" }, (l) => lines.push(l));
+    checkRemovedSettings({ CX_ROOT: "/repo", CX_INDEX_DIR: "/idx", CX_API_TOOLS: "1", CX_TABLE: "chunks", CX_MEMORY: " " }, (l) => lines.push(l));
     expect(lines).toEqual([]);
     expect(movedSettingsSet({ CX_MEMORY: " " })).toEqual([]);
   });
 
-  it("says each setting that is set, and only the first time", () => {
+  it.each(REFUSED)("refuses $name in one paragraph naming it and what replaces it", (setting) => {
+    const lines: string[] = [];
+    let message = "";
+    try {
+      checkRemovedSettings({ [setting.name]: "x" }, (l) => lines.push(l));
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toBe(removedRefusal([setting]));
+    expect(message).toContain(`will not start with ${setting.name} set`);
+    expect(message).toContain(setting.replacement === null ? "It has no replacement." : `(${DATA_SERVER_PACKAGE}): use ${setting.replacement} there.`);
+    expect(message).toContain("Unset it to serve this repository's code index.");
+    expect(message).not.toContain("\n");
+    expect(lines).toEqual([]);
+  });
+
+  it.each(NOTED)("says $name in one line and goes on", (setting) => {
+    const lines: string[] = [];
+    checkRemovedSettings({ [setting.name]: "1" }, (l) => lines.push(l));
+    expect(lines).toEqual([removedNote(setting)]);
+    expect(lines[0]).toContain(`${setting.name} was removed and is ignored`);
+    expect(lines[0]).toContain(setting.replacement === null ? "It has no replacement." : setting.replacement);
+    expect(lines[0]).not.toContain("\n");
+  });
+
+  it("names every setting that stops it, and notes nothing beside a refusal", () => {
     const lines: string[] = [];
     const env = Object.fromEntries(ENV_SETTINGS.map((s) => [s.name, "1"]));
-    noteMovedSettings(env, (l) => lines.push(l));
-    expect(lines).toHaveLength(ENV_SETTINGS.length);
-    for (const s of ENV_SETTINGS) expect(lines.filter((l) => l.includes(`${s.name} is `))).toHaveLength(1);
-    noteMovedSettings(env, (l) => lines.push(l));
-    expect(lines).toHaveLength(ENV_SETTINGS.length);
+    expect(() => checkRemovedSettings(env, (l) => lines.push(l))).toThrow(/will not start with CX_LOCAL_DB, CX_ACCOUNT_DATA, CX_PLAYBOOK set\..*Unset them/);
+    expect(lines).toEqual([]);
   });
 
-  it("says a tool once however often it is called, and nothing for a tool that stays", () => {
-    const lines: string[] = [];
-    for (const name of ["hydrate", "hydrate", "find", "search", "sql", "read", "cite"]) noteMovedTool(name, (l) => lines.push(l));
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain("infino_hydrate");
-  });
-
-  it("is keyed by what is named, so two things sharing a row are each said", () => {
-    const lines: string[] = [];
-    noteMoved(MOVED_MEMORY_HOOK, "a", (l) => lines.push(l));
-    noteMoved(MOVED_MEMORY_HOOK, "b", (l) => lines.push(l));
-    noteMoved(MOVED_MEMORY_HOOK, "a", (l) => lines.push(l));
-    expect(lines).toHaveLength(2);
+  it("says the memory hook an earlier install wrote was removed, and how to take its entry out", () => {
+    expect(removedHookNote()).toContain("cx hook memory");
+    expect(removedHookNote()).toContain("It has no replacement.");
+    expect(removedHookNote()).toContain("cx install");
   });
 });
 
 describe("the server", () => {
   const platform = () => scriptPlatform({ list_tables: () => [200, []], table_card: () => [404, { error: "no card" }] });
-  /** Start a server, list its tools, call each of `calls`, and return what
-   * it wrote to stderr that is one of these notices. */
-  async function noticesOf(calls: Array<[string, Record<string, unknown>]> = []): Promise<string[]> {
+  /** Start a server and list its tools; what it wrote to stderr about a
+   * removed setting, its tools, and what it asked the platform. */
+  async function started(scripted: Platform, options: { readOnly?: boolean } = {}): Promise<{ notes: string[]; tools: string[] }> {
     const lines: string[] = [];
     vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => void lines.push(args.join(" ")));
-    const s = await start(platform(), "cx-moved-");
+    const s = await start(scripted, "cx-moved-", options);
     try {
-      await s.client.listTools();
-      for (const [name, args] of calls) await s.client.callTool({ name, arguments: args });
+      const { tools } = await s.client.listTools();
+      return { notes: lines.filter(isRemoval), tools: tools.map((t) => t.name).sort() };
     } finally {
       await stop(s);
     }
-    return lines.filter(isNotice);
   }
 
-  it("over the code index with no account says nothing new", async () => {
-    expect(await noticesOf([["find", { query: "nothing" }]])).toEqual([]);
+  it("over the code index with no account says nothing of any of it", async () => {
+    expect(await started(platform())).toEqual({ notes: [], tools: ["find", "read", "sql"] });
   });
 
   describe("with an account", () => {
@@ -139,34 +150,25 @@ describe("the server", () => {
       configureHosted(null);
     });
 
-    it("over the code index says nothing new", async () => {
-      expect(await noticesOf()).toEqual([]);
+    it("over the code index says nothing of any of it", async () => {
+      expect(await started(platform())).toEqual({ notes: [], tools: ["find", "read", "search", "sql"] });
     });
 
-    it("says a moving tool on its first call alone, and the database argument once", async () => {
-      const notices = await noticesOf([
-        ["tables", {}],
-        ["tables", {}],
-        ["sql", { query: "SELECT 1", database: "other" }],
-        ["sql", { query: "SELECT 2", database: "other" }],
-      ]);
-      expect(notices.filter((l) => l.includes("the tables tool"))).toHaveLength(1);
-      expect(notices.filter((l) => l.includes("the database argument"))).toHaveLength(1);
-      expect(notices).toHaveLength(2);
+    it.each(REFUSED)("will not start with $name, and asks the platform nothing first", async (setting) => {
+      process.env[setting.name] = setting.name === "CX_ACCOUNT_DATA" ? "database" : "/some/where";
+      const scripted = platform();
+      await expect(start(scripted, "cx-moved-")).rejects.toThrow(removedRefusal([setting]));
+      expect(scripted.sent).toEqual([]);
     });
 
-    it("says a setting it was started with, once across restarts in one process", async () => {
-      // A process that has said nothing yet: the tests above said these.
-      vi.resetModules();
-      const fresh = await import("../src/core/config.js");
-      fresh.configureHosted(fresh.hostedSettingsFromFlags({ db: "http://127.0.0.1:9/repo" }, { [fresh.API_KEY_ENV]: "inf_test_key_do_not_log" }));
-      process.env.CX_ACCOUNT_DATA = "database";
-      process.env.CX_WEB_FETCH = "1";
-      const first = await noticesOf();
-      expect(first.filter((l) => l.includes("CX_ACCOUNT_DATA is moving") && l.includes("INFINO_MCP_SCOPE"))).toHaveLength(1);
-      expect(first.filter((l) => l.includes("CX_WEB_FETCH is moving") && l.includes("INFINO_MCP_WEB_FETCH=1"))).toHaveLength(1);
-      expect(first).toHaveLength(2);
-      expect(await noticesOf()).toEqual([]);
+    it.each(NOTED)("starts as code search with $name set, saying so in one line", async (setting) => {
+      process.env[setting.name] = setting.name === "CX_CARD_TIER" ? "lean" : "1";
+      expect(await started(platform())).toEqual({ notes: [removedNote(setting)], tools: ["find", "read", "search", "sql"] });
+    });
+
+    it("treats --read-only, which the HTTP transport still passes, as CX_READ_ONLY", async () => {
+      const readOnly = NOTED.find((s) => s.name === "CX_READ_ONLY")!;
+      expect(await started(platform(), { readOnly: true })).toEqual({ notes: [removedNote(readOnly)], tools: ["find", "read", "search", "sql"] });
     });
   });
 });

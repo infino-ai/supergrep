@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 //
 // The MCP server end to end on an in-memory transport against a scripted
-// platform: what the server test files (chunks-server, rows-server) share.
+// platform: what the server test files (chunks-server and the rest) share.
 // Not a test file itself. `start` imports the server at call time rather
 // than at load: the server reads its environment when its module loads
 // (CX_TABLE is a constant of config.ts), and a static import here would run
@@ -14,8 +14,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-// A type alone: erased at load, so it reads no environment.
-import type { Embedder } from "../src/core/embedder.js";
 
 /** One request the platform saw: the op (`/v1/<op>/...`) and its JSON body -
  * or, for a GET, its query parameters, the only body such a request has -
@@ -140,18 +138,15 @@ export interface Started {
 }
 
 /** Start the server for a fresh temp root against `platform`, with a client
- * connected to it. `prefix` names the temp dir; `startupBudgetMs`, when
- * given, is the server's wait on the database's other tables. */
-export async function start(
-  platform: Platform,
-  prefix: string,
-  options: { startupBudgetMs?: number; accountData?: "account" | "database" | "table"; localEmbedder?: Embedder } = {},
-): Promise<Started> {
+ * connected to it. `prefix` names the temp dir; `root`, when given, is a
+ * directory to serve in its place, and `readOnly` the flag the HTTP
+ * transport passes. */
+export async function start(platform: Platform, prefix: string, options: { readOnly?: boolean; root?: string } = {}): Promise<Started> {
   const { serveMcp } = await import("../src/mcp/server.js");
-  const root = mkdtempSync(join(tmpdir(), prefix));
+  const root = options.root ?? mkdtempSync(join(tmpdir(), prefix));
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   const t0 = performance.now();
-  await serveMcp(root, { transport: serverSide, hostedOptions: { fetch: platform.fetch }, ...options });
+  await serveMcp(root, { transport: serverSide, hostedOptions: { fetch: platform.fetch }, ...(options.readOnly ? { readOnly: true } : {}) });
   const startupMs = performance.now() - t0;
   // The data plane's startup reads: the account plane's feature read is
   // checked on its own (`features`).
