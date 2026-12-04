@@ -17,7 +17,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { InstallError, answerHookMatcher, answerHooks, installCmd, platformArgs, serverEntry } from "../src/commands/install-cmd.js";
+import { InstallError, answerHookMatcher, answerHooks, dataServerEntry, installCmd, platformArgs, serverEntry } from "../src/commands/install-cmd.js";
 
 const VERSION = "9.9.9";
 
@@ -661,46 +661,40 @@ describe("cx install: the Stop hooks", () => {
       return c.slice(c.indexOf(" hook "));
     });
 
-  it("writes the figures and memory Stop hooks beside a platform entry, and tells the server to recall memory", async () => {
+  it("writes the figures Stop hook beside a platform entry, and no memory hook or setting", async () => {
     await installCmd({ path: root, db: "https://host/db" }, VERSION);
     const entry = read(configIn(root)).mcpServers["code-context"];
-    expect(entry.env).toEqual({ CX_MEMORY: "1" });
+    expect(entry.env).toBeUndefined();
     const hooks = read(settingsIn(root)).hooks;
     // No hook on any tool's result, and none before a tool runs.
     expect(hooks.PostToolUse).toBeUndefined();
     expect(hooks.PreToolUse).toBeUndefined();
-    // Two Stop hooks, none with a matcher: one sends the model back to
-    // compute with sql a figure of its final answer no tool result holds,
-    // and memory's writes the turn to the database it names.
+    // One Stop hook, with no matcher: it sends the model back to compute
+    // with sql a figure of its final answer no tool result holds.
     const stop = hooks.Stop as Array<{ matcher?: string; hooks: Array<{ type: string; command: string }> }>;
-    expect(stop).toHaveLength(2);
-    for (const [i, tail] of [" hook answer-figures --server code-context", " hook memory --server code-context --db https://host/db"].entries()) {
-      expect(stop[i].matcher).toBeUndefined();
-      expect(stop[i].hooks).toHaveLength(1);
-      expect(stop[i].hooks[0].command.endsWith(tail)).toBe(true);
-      // The same build the server entry runs, so the hook and the server
-      // cannot disagree about which cx they are.
-      expect(stop[i].hooks[0].command.startsWith(entry.command)).toBe(true);
-    }
+    expect(stop).toHaveLength(1);
+    expect(stop[0].matcher).toBeUndefined();
+    expect(stop[0].hooks).toHaveLength(1);
+    expect(stop[0].hooks[0].command.endsWith(" hook answer-figures --server code-context")).toBe(true);
+    // The same build the server entry runs, so the hook and the server
+    // cannot disagree about which cx they are.
+    expect(stop[0].hooks[0].command.startsWith(entry.command)).toBe(true);
   });
 
-  it("points the memory hook at the database a flagless install resolved from the stored account", () => {
-    const [, memory] = answerHooks({ db: "https://host/acct-db", apiKeyFile: "/keys/infino" }, VERSION, "code-context").Stop;
-    expect(memory.matcher).toBeUndefined();
-    expect(memory.hooks[0].command.endsWith(" hook memory --server code-context --db https://host/acct-db --api-key-file /keys/infino")).toBe(true);
+  it("takes out the memory Stop hook an earlier version wrote, and no other server's", async () => {
+    mkdirSync(join(root, ".claude"), { recursive: true });
+    const earlier = (event: string, server: string) => ({ hooks: [{ type: "command", command: `npx -y @infino-ai/code-context@0.6.0 hook ${event} --server ${server} --db https://host/${server}` }] });
+    writeFileSync(settingsIn(root), JSON.stringify({ hooks: { Stop: [earlier("memory", "code-context"), earlier("memory", "staging")] } }));
+    await installCmd({ path: root, db: "https://host/db" }, VERSION);
+    expect(stopTails()).toEqual([" hook memory --server staging --db https://host/staging", " hook answer-figures --server code-context"]);
   });
 
-  it("keeps each server's Stop hooks, the memory one naming its own database, on an install or uninstall of another", async () => {
+  it("keeps each server's Stop hook on an install or uninstall of another", async () => {
     await installCmd({ path: root, db: "https://host/prod" }, VERSION);
     await installCmd({ path: root, name: "staging", db: "https://host/staging" }, VERSION);
-    expect(stopTails()).toEqual([
-      " hook answer-figures --server code-context",
-      " hook memory --server code-context --db https://host/prod",
-      " hook answer-figures --server staging",
-      " hook memory --server staging --db https://host/staging",
-    ]);
+    expect(stopTails()).toEqual([" hook answer-figures --server code-context", " hook answer-figures --server staging"]);
     await installCmd({ path: root, name: "staging", uninstall: true }, VERSION);
-    expect(stopTails()).toEqual([" hook answer-figures --server code-context", " hook memory --server code-context --db https://host/prod"]);
+    expect(stopTails()).toEqual([" hook answer-figures --server code-context"]);
   });
 
   it("takes out every hook an earlier version wrote for the answer tool, and gives another server its own figures hook", async () => {
@@ -726,11 +720,7 @@ describe("cx install: the Stop hooks", () => {
     // staging's answer entry is not this install's to take.
     expect(after.PostToolUse).toEqual([answerEntry("staging")]);
     expect(after.PreToolUse).toBeUndefined();
-    expect(stopTails()).toEqual([
-      " hook answer-figures --server staging",
-      " hook answer-figures --server code-context",
-      " hook memory --server code-context --db https://host/db",
-    ]);
+    expect(stopTails()).toEqual([" hook answer-figures --server staging", " hook answer-figures --server code-context"]);
   });
 
   it("replaces the Stop hooks an earlier version wrote, with or without a server name", async () => {
@@ -739,7 +729,7 @@ describe("cx install: the Stop hooks", () => {
     const named = (event: string) => ({ hooks: [{ type: "command", command: `npx -y code-context@0.5.1 hook ${event} --server code-context` }] });
     writeFileSync(settingsIn(root), JSON.stringify({ hooks: { Stop: [legacy("answer-stop"), legacy("answer-figures"), named("answer-stop")] } }));
     await installCmd({ path: root, db: "https://host/db" }, VERSION);
-    expect(stopTails()).toEqual([" hook answer-figures --server code-context", " hook memory --server code-context --db https://host/db"]);
+    expect(stopTails()).toEqual([" hook answer-figures --server code-context"]);
   });
 
   it("refuses a server name Claude Code would rewrite in its tools' names where hooks would be written", async () => {
@@ -769,6 +759,135 @@ describe("cx install: the Stop hooks", () => {
     expect(read(other).mcpServers["code-context"].env).toBeUndefined();
     expect(existsSync(settingsIn(root))).toBe(false);
   });
+});
+
+describe("cx install: the Infino MCP server beside the code server", () => {
+  const DATA = "code-context-data";
+  const NPX = ["npx", "-y", "@infino-ai/mcp-server"];
+  const SECRET = "inf_deadbeef";
+  /** A platform that registers any database. */
+  const registering = (async () => new Response("{}", { status: 201 })) as unknown as typeof fetch;
+  /** The two config files an install writes entries into: Claude Code's
+   * project config, with hooks beside it, and any other client's file of the
+   * same `mcpServers` shape, named by --config. */
+  const CLIENTS: Array<[string, () => { config?: string }, () => string]> = [
+    ["the project's .mcp.json", () => ({}), () => configIn(root)],
+    ["another client's config (--config)", () => ({ config: join(root, "cursor", "mcp.json") }), () => join(root, "cursor", "mcp.json")],
+  ];
+
+  for (const [client, target, file] of CLIENTS) {
+    describe(client, () => {
+      it("with an account stored, writes both servers on the same database, and no key", async () => {
+        signIn("https://platform.example");
+        await installCmd({ path: root, ...target() }, VERSION, { fetch: registering });
+        const servers = read(file()).mcpServers;
+        expect(Object.keys(servers)).toEqual(["code-context", DATA]);
+        const db = servers["code-context"].args[servers["code-context"].args.indexOf("--db") + 1];
+        expect(db.startsWith("https://platform.example/")).toBe(true);
+        // The same endpoint, and the key read from the stored account's file
+        // when the server starts: the environment's own first, as the code
+        // server reads it.
+        expect(servers[DATA].env).toEqual({ INFINO_MCP_URI: db });
+        expect(servers[DATA].command).toBe("sh");
+        expect(servers[DATA].args).toEqual([
+          "-c",
+          `INFINO_API_KEY="\${INFINO_API_KEY:-$(cat "\${CX_ACCOUNT_DIR:-$HOME/.infino}/key")}"; export INFINO_API_KEY; exec ${NPX.join(" ")}`,
+          "sh",
+        ]);
+        // No key, and nobody's home directory, in a file that gets committed.
+        const written = readFileSync(file(), "utf8");
+        expect(written).not.toContain(SECRET);
+        expect(written).not.toContain(accountDir);
+      });
+
+      it("without an account, writes the code server alone, as it always did", async () => {
+        await installCmd({ path: root, ...target() }, VERSION);
+        const servers = read(file()).mcpServers;
+        expect(Object.keys(servers)).toEqual(["code-context"]);
+        expect(servers["code-context"].args).not.toContain("--db");
+      });
+
+      it("changes nothing on a second run", async () => {
+        signIn("https://platform.example");
+        await installCmd({ path: root, ...target() }, VERSION, { fetch: registering });
+        const first = readFileSync(file(), "utf8");
+        await installCmd({ path: root, ...target() }, VERSION, { fetch: registering });
+        expect(readFileSync(file(), "utf8")).toBe(first);
+      });
+
+      it("uninstall removes both, and only the entries an install wrote", async () => {
+        const theirs = { command: "node", args: ["theirs.js"] };
+        const path = file();
+        mkdirSync(join(path, ".."), { recursive: true });
+        writeFileSync(path, JSON.stringify({ mcpServers: { other: theirs, "other-data": theirs } }));
+        signIn("https://platform.example");
+        await installCmd({ path: root, ...target() }, VERSION, { fetch: registering });
+        expect(Object.keys(read(path).mcpServers)).toEqual(["other", "other-data", "code-context", DATA]);
+        await installCmd({ path: root, ...target(), uninstall: true }, VERSION);
+        expect(read(path).mcpServers).toEqual({ other: theirs, "other-data": theirs });
+      });
+    });
+  }
+
+  it("reads the key from the file --api-key-file names, which stays out of the script", async () => {
+    await installCmd({ path: root, db: "https://host/db", apiKeyFile: "/keys/my infino" }, VERSION);
+    const data = read(configIn(root)).mcpServers[DATA];
+    expect(data.env).toEqual({ INFINO_MCP_URI: "https://host/db" });
+    expect(data.args).toEqual(["-c", `INFINO_API_KEY="$(cat "$1")"; export INFINO_API_KEY; exec ${NPX.join(" ")}`, "sh", "/keys/my infino"]);
+  });
+
+  it("is the plain command when the key is the environment's: --db and no key on file", async () => {
+    await installCmd({ path: root, db: "https://host/db" }, VERSION);
+    expect(read(configIn(root)).mcpServers[DATA]).toEqual({ command: NPX[0], args: NPX.slice(1), env: { INFINO_MCP_URI: "https://host/db" } });
+  });
+
+  it("is the plain command on Windows, which has no sh", () => {
+    expect(dataServerEntry({ db: "https://host/db" }, true, "win32")).toEqual({ command: NPX[0], args: NPX.slice(1), env: { INFINO_MCP_URI: "https://host/db" } });
+  });
+
+  it("is named after the code server's entry, so two installs in one config keep their own", async () => {
+    await installCmd({ path: root, db: "https://host/prod" }, VERSION);
+    await installCmd({ path: root, name: "staging", db: "https://host/staging" }, VERSION);
+    const servers = read(configIn(root)).mcpServers;
+    expect(Object.keys(servers)).toEqual(["code-context", DATA, "staging", "staging-data"]);
+    expect(servers["staging-data"].env).toEqual({ INFINO_MCP_URI: "https://host/staging" });
+    await installCmd({ path: root, name: "staging", uninstall: true }, VERSION);
+    expect(Object.keys(read(configIn(root)).mcpServers)).toEqual(["code-context", DATA]);
+  });
+
+  it("takes the data entry out when a later install has no account to write it for", async () => {
+    await installCmd({ path: root, db: "https://host/db" }, VERSION);
+    expect(read(configIn(root)).mcpServers[DATA]).toBeDefined();
+    await installCmd({ path: root, localOnly: true }, VERSION);
+    expect(Object.keys(read(configIn(root)).mcpServers)).toEqual(["code-context"]);
+  });
+
+  it("leaves a data server the person set up themselves over the same database as the one there is, and says so", async () => {
+    const theirs = { command: "npx", args: ["-y", "@infino-ai/mcp-server"], env: { INFINO_MCP_URI: "https://host/db/" } };
+    writeFileSync(configIn(root), JSON.stringify({ mcpServers: { infino: theirs } }));
+    const notes: string[] = [];
+    vi.mocked(console.log).mockImplementation((line?: unknown) => void notes.push(String(line)));
+    await installCmd({ path: root, db: "https://host/db" }, VERSION);
+    const servers = read(configIn(root)).mcpServers;
+    expect(servers.infino).toEqual(theirs);
+    expect(servers[DATA]).toBeUndefined();
+    expect(notes.some((n) => n.includes("infino already runs @infino-ai/mcp-server"))).toBe(true);
+    await installCmd({ path: root, uninstall: true }, VERSION);
+    expect(read(configIn(root)).mcpServers).toEqual({ infino: theirs });
+  });
+
+  it("--dry-run prints both entries and writes neither", async () => {
+    const lines: string[] = [];
+    vi.mocked(console.log).mockImplementation((line?: unknown) => void lines.push(String(line)));
+    await installCmd({ path: root, db: "https://host/db", dryRun: true }, VERSION);
+    expect(existsSync(configIn(root))).toBe(false);
+    expect(lines.some((l) => l.includes(DATA))).toBe(true);
+    expect(lines.some((l) => l.includes('"INFINO_MCP_URI": "https://host/db"'))).toBe(true);
+  });
+});
+
+describe("cx install: the Stop hooks, continued", () => {
+  const settingsIn = (dir: string) => join(dir, ".claude", "settings.json");
 
   it("leaves other hooks alone, replaces ours on a re-run, and removes ours on uninstall", async () => {
     mkdirSync(join(root, ".claude"), { recursive: true });
@@ -781,8 +900,8 @@ describe("cx install: the Stop hooks", () => {
     const after = read(settingsIn(root));
     expect(after.permissions).toEqual({ allow: ["Read"] });
     expect(after.hooks.PostToolUse).toEqual([{ matcher: "Bash", hooks: [{ type: "command", command: "echo theirs" }] }]);
-    // Their Stop hook stands beside our two.
-    expect(after.hooks.Stop).toHaveLength(3);
+    // Their Stop hook stands beside ours.
+    expect(after.hooks.Stop).toHaveLength(2);
     expect(after.hooks.Stop[0]).toEqual({ hooks: [{ type: "command", command: "echo stop" }] });
     await installCmd({ path: root, uninstall: true }, VERSION);
     const removed = read(settingsIn(root));
