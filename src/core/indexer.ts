@@ -45,12 +45,12 @@
 // THE PLATFORM'S RECORD. The platform database also keeps its own record of
 // the chunks table (RECORD_FILES_TABLE, RECORD_BUILD_TABLE): every file of the
 // tree the table was last brought up to, by path and hash, and the manifest of
-// the build that loaded it. A build writes it after its load; a sync marks its
-// paths in it as being applied before the table sees the diff, and as applied
-// after. So a machine with no index of its own - a fresh CI runner, a new
-// checkout - builds its local index whole and applies only the tree's diff
-// against the record to the platform table, instead of reloading it.
-// `cx index --full` (reloadPlatform) still reloads it.
+// the build that loaded it. A build empties it before its load and writes it
+// after; a sync marks its paths in it as being applied before the table sees
+// the diff, and as applied after. So a machine with no index of its own - a
+// fresh CI runner, a new checkout - builds its local index whole and applies
+// only the tree's diff against the record to the platform table, instead of
+// reloading it. `cx index --full` (reloadPlatform) still reloads it.
 
 import {
   appendFileSync,
@@ -723,11 +723,11 @@ async function loadPlatform(
 
   // A build replaces the platform table the way it replaces the local one:
   // the two are the same index, and a build is a full rebuild of both. The
-  // record goes first, so no record outlives the table it describes.
-  if (tables.includes(RECORD_BUILD_TABLE)) {
-    await hosted.dropTable(RECORD_BUILD_TABLE, true);
-    meterHostedCall(meter, hosted);
-  }
+  // record is opened first, so no record outlives the table it describes, and
+  // a load that stops leaves a files table with no build row: a record no
+  // sync or build trusts, never a table that reads as one loaded before the
+  // platform kept a record.
+  await openRecord(hosted, tables, meter);
   if (tables.includes(TABLE)) {
     await hosted.dropTable(TABLE, true);
     meterHostedCall(meter, hosted);
@@ -747,8 +747,8 @@ async function loadPlatform(
       : undefined;
   const vectorState: VectorState = platform || dim !== undefined ? "ready" : "none";
   // The record of what the table now holds, written after the load so that a
-  // load that fails leaves none.
-  await writeRecord(hosted, tables.filter((t) => t !== RECORD_BUILD_TABLE), scanned.fileState, toManifest({ ...stats, vectors: vectorState }, analyzer, embedderInfo, "hosted"), meter);
+  // load that fails leaves it unfinished.
+  await closeRecord(hosted, scanned.fileState, toManifest({ ...stats, vectors: vectorState }, analyzer, embedderInfo, "hosted"), meter);
   const loadStats: HostedLoadStats = { ...meter, loadWallMs: Math.round(performance.now() - tLoad) };
   writePlatformManifest(indexDirPath, toManifest({ ...stats, vectors: vectorState, hosted: loadStats }, analyzer, embedderInfo, "hosted"));
   return loadStats;
@@ -767,7 +767,8 @@ export const RECORD_FILES_TABLE = "index_files";
 /** The record's other half: the platform manifest of the build that loaded
  * the chunks table (its analyzer and who fills its vectors), as one JSON row.
  * Written last by a build and dropped first by the next, so its presence says
- * RECORD_FILES_TABLE describes the chunks table. */
+ * RECORD_FILES_TABLE describes the chunks table, and a files table without it
+ * says the record was left unfinished. */
 export const RECORD_BUILD_TABLE = "index_build";
 const RECORD_FILES_COLUMNS: JsonColumn[] = [
   { name: "path", type: "large_utf8" },
@@ -862,6 +863,14 @@ function recordFits(manifest: Manifest, platform: boolean, analyzer: Analyzer | 
 /** Write the whole record: the build row dropped, the files table replaced,
  * then the build row written last. `tables` lists the database as it is. */
 async function writeRecord(hosted: HostedDb, tables: string[], state: FileState, manifest: Manifest, meter: HostedMeter): Promise<void> {
+  await openRecord(hosted, tables, meter);
+  await closeRecord(hosted, state, manifest, meter);
+}
+
+/** The record's first half: the build row dropped and the files table
+ * replaced by an empty one. Until closeRecord, the database holds a files
+ * table with no build row, which says the record is unfinished. */
+async function openRecord(hosted: HostedDb, tables: string[], meter: HostedMeter): Promise<void> {
   if (tables.includes(RECORD_BUILD_TABLE)) {
     await hosted.dropTable(RECORD_BUILD_TABLE, true);
     meterHostedCall(meter, hosted);
@@ -872,6 +881,10 @@ async function writeRecord(hosted: HostedDb, tables: string[], state: FileState,
   }
   await hosted.createTable(RECORD_FILES_TABLE, RECORD_FILES_COLUMNS, NO_INDEXES);
   meterHostedCall(meter, hosted);
+}
+
+/** The record's second half: every file's row, then the build row last. */
+async function closeRecord(hosted: HostedDb, state: FileState, manifest: Manifest, meter: HostedMeter): Promise<void> {
   await appendRecordRows(hosted, Object.entries(state.files).map(([path, entry]) => ({ path, hash: entry.hash })), meter);
   await hosted.createTable(RECORD_BUILD_TABLE, RECORD_BUILD_COLUMNS, NO_INDEXES);
   meterHostedCall(meter, hosted);
@@ -1475,6 +1488,12 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     }
     platformTables = await hosted.listTables();
     if (!platformTables.includes(TABLE)) return rebuildRequired(`no ${TABLE} table on the platform database`);
+    // A files table with no build row is a record a build or sync left
+    // unfinished: a reload elsewhere may have stopped with the table empty or
+    // partial. Nothing vouches for the table, so no sync writes over it.
+    if (platformTables.includes(RECORD_FILES_TABLE) && !platformTables.includes(RECORD_BUILD_TABLE)) {
+      return rebuildRequired(`the platform's record of the ${TABLE} table is unfinished (a build or sync of it stopped, or is still under way) - a build reloads it`);
+    }
     const indexedPlatform = platformManifest.embedder?.provider === PLATFORM_EMBEDDER_PROVIDER;
     if (platformManifest.vectors === "ready") {
       if (indexedPlatform && provider !== "platform") {

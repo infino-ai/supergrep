@@ -384,8 +384,9 @@ describe("a build with a platform database (client vectors)", () => {
     expect(localRowCount(db)).toBe(stats.chunks);
     expect(localPaths(db)).toEqual(Array.from({ length: BIG_FILES }, (_, f) => `docs/big${f}.txt`));
 
-    // The platform lifecycle: the existing table goes, one create, one append
-    // per wave; then the platform's record of what it holds.
+    // The platform lifecycle: the record's files table emptied first, so a
+    // load that stops leaves its record unfinished; the existing table goes,
+    // one create, one append per wave; then the record of what it holds.
     const waves = Math.ceil(stats.chunks / APPEND_BATCH);
     expect(chunkOps(platform.calls)).toEqual(["list_tables", "drop_table", "create_table", ...Array<string>(waves).fill("append")]);
     expect(platform.calls.filter(isRecordCall).map((c) => `${c.op} ${tableOf(c)}`)).toEqual([
@@ -394,11 +395,13 @@ describe("a build with a platform database (client vectors)", () => {
       `create_table ${RECORD_BUILD_TABLE}`,
       `append ${RECORD_BUILD_TABLE}`,
     ]);
-    expect(platform.calls.findIndex(isRecordCall)).toBeGreaterThan(platform.calls.findLastIndex((c) => tableOf(c) === TABLE));
+    const firstChunkCall = platform.calls.findIndex((c) => tableOf(c) === TABLE);
+    expect(platform.calls.findIndex(isRecordCall)).toBeLessThan(firstChunkCall);
+    expect(platform.calls.findIndex((c) => c.op === "append" && isRecordCall(c))).toBeGreaterThan(platform.calls.findLastIndex((c) => tableOf(c) === TABLE));
     for (const call of platform.calls) expect(call.headers.authorization).toBe(`Bearer ${KEY}`);
-    expect(platform.calls[1].json).toEqual({ table_name: TABLE, purge: true });
+    expect(platform.calls[firstChunkCall].json).toEqual({ table_name: TABLE, purge: true });
 
-    const created = createBody(platform.calls[2]);
+    const created = createBody(platform.calls[firstChunkCall + 1]);
     expect(created.table_name).toBe(TABLE);
     expect(created.schema).toEqual([...TEXT_COLUMNS, { name: "embedding", type: "vector", dim: DIM }]);
     expect(created.indexes).toEqual({
@@ -486,7 +489,7 @@ describe("a build with a platform database (client vectors)", () => {
     writeSmallFixture(root);
     const platform = fakePlatform();
     await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local", analyzer: "standard" });
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.indexes).toEqual({
       fts: [{ column: "content", analyzer: "standard" }],
       vector: [{ column: "embedding", metric: "cosine" }],
@@ -508,7 +511,7 @@ describe("a build with a platform database (client vectors)", () => {
     // The record still lists the binary file, so a later build knows it was seen.
     expect(platform.record()).toEqual([{ path: "blob.txt", hash: readFileState(dir)!.files["blob.txt"].hash }]);
     expect(localRowCount(db)).toBe(0);
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema[created.schema.length - 1]).toEqual({ name: "embedding", type: "vector", dim: DIM });
     expect(chunkOps(platform.calls)).toEqual(["list_tables", "create_table"]);
   });
@@ -547,7 +550,7 @@ describe("a build with a platform database (client vectors)", () => {
     // A rebuild with no analyzer recreates the table with the one it had.
     const second = fakePlatform([TABLE]);
     await indexRepo({ root, db, hosted: second.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
-    const created = createBody(second.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(second.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.indexes).toMatchObject({ fts: [{ column: "content", analyzer: "standard" }] });
     expect(readPlatformManifest(dir)!.analyzer).toBe("standard");
     // Only an explicit, differing request changes it.
@@ -576,7 +579,7 @@ describe("a build with a platform database (the platform embeds)", () => {
     expect(stats.vectors).toBe("none");
     expect(stats.embedMs).toBeGreaterThanOrEqual(0);
 
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema).toEqual([...TEXT_COLUMNS, { name: "embedding", type: "embedding", source: ["content"] }]);
     // The platform indexes an embedding column by itself; a vector entry for
     // it would be a 400.
@@ -631,7 +634,7 @@ describe("a build with a platform database (the platform embeds)", () => {
     writeSmallFixture(root);
     const platform = fakePlatform();
     await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder });
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema.at(-1)).toEqual({ name: "embedding", type: "embedding", source: ["content"] });
   });
 });
@@ -642,7 +645,7 @@ describe("a build with a platform database (keyword only)", () => {
     const platform = fakePlatform();
     const stats = await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "local" });
     expect(stats.vectors).toBe("none");
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema).toEqual(TEXT_COLUMNS);
     expect(created.indexes).toEqual({ fts: [{ column: "content", analyzer: "ascii_lower" }] });
     const append = platform.calls.find((c) => c.op === "append")!;
@@ -670,7 +673,7 @@ describe("failures during a build", () => {
     expect(stats.embedError).toBe("model download failed");
     expect(stats.hostedError).toBeUndefined();
     expect(localRowCount(db)).toBe(3);
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema).toEqual(TEXT_COLUMNS);
     expect(indexDirFiles(dir).filter((f) => f.startsWith("spill."))).toEqual([]);
   });
@@ -1123,6 +1126,43 @@ describe("the platform's record of its table", () => {
     expect((outcome as SyncResult).hosted).toMatchObject({ appendCalls: 2 });
     expect((outcome as SyncResult).hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * 4);
     expect((outcome as SyncResult).hosted!.loadWallMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("asks for a build, and records nothing, when a reload elsewhere stopped before its record", async () => {
+    // With and without a record before the reload: either way the table is
+    // left empty, and only the unfinished record says so.
+    for (const legacy of [false, true]) {
+      const platform = fakePlatform();
+      await build(platform);
+      if (legacy) platform.forgetRecord();
+      const failing = new HostedDb(TARGET, {
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+          return platform.fetch(input, init);
+        },
+      });
+      const failed = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: failing, indexDirPath: other.dir, embedProvider: "platform", reloadPlatform: true }));
+      expect(failed.hostedError).toMatch(/500/);
+      expect(platform.rows()).toEqual([]);
+      expect(platform.record(RECORD_BUILD_TABLE)).toBeUndefined();
+
+      // This machine's state matches its tree: it must not vouch for the table.
+      const before = platform.calls.length;
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/record of the chunks table is unfinished/);
+      expect(platform.calls.slice(before).map((c) => c.op)).toEqual(["list_tables"]);
+
+      // The build it asks for reloads the table, and the record with it.
+      const rebuilt = await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(rebuilt.hosted!.fromRecord).toBeUndefined();
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+      expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+      const fresh = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      expect(fresh.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+      expect(platform.rows()).toHaveLength(3);
+    }
   });
 
   it("keeps a path a sync did not finish marked, so a build elsewhere re-applies it", async () => {
