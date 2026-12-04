@@ -43,9 +43,11 @@ copy of the data. Try it live at https://infino.ai/supergrep.
 - CLI: `cx install`, `cx login`, `cx index` (incremental; `--full`,
   `--watch`, `--no-embed`, `--max-files`), `cx find`, `cx search`, `cx sql`,
   `cx status`, `cx usage`, `cx mcp`.
-- Corpora that do not fit on a laptop are written out as Parquet in object
-  storage and indexed there by the platform (`POST /v1/hydrate`); nothing
-  passes through the machine.
+- Code search only. The tools over the tables of an Infino account and over
+  a local Infino database moved to the Infino MCP server
+  (`@infino-ai/mcp-server`, `infino_`-prefixed tools): run it beside this
+  one, which `cx install` sets up when the machine has an account. See
+  [Account data moved](docs/plugins.md#account-data-moved).
 
 ## Evidence
 
@@ -82,6 +84,6 @@ copy of the data. Try it live at https://infino.ai/supergrep.
   every sync updates both copies.
 - Config via env: `CX_ROOT`, `CX_INDEX_DIR`, `CX_AUTO_INDEX`, `CX_AUTO_SYNC`,
   `CX_SYNC_INTERVAL_SECS`, `CX_NO_EMBED`, `CX_MAX_FILES`,
-  `CX_MAX_FILE_BYTES`, `CX_TABLE`, `CX_ACCOUNT_DATA`. Platform settings are
+  `CX_MAX_FILE_BYTES`, `CX_TABLE`. Platform settings are
   command-line flags on `cx index` and `cx mcp`; see
   [the reference](docs/reference.md).

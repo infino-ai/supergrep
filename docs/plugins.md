@@ -1,98 +1,73 @@
 # Building on SuperGrep
 
-Plugins and hosted pages run the same published server as everyone else and
-set it up with environment variables, never with a fork. This page is the
-contract: the settings a consumer may rely on, what each one does, and the
-tools each kind of consumer is offered. It is versioned with the package. A
-release that changes a setting's meaning or a consumer's tool list says so in
-its notes.
+Plugins run the same published server as everyone else and set it up with
+environment variables, never with a fork. This page is the contract: the
+settings a consumer may rely on, what each one does, and the tools each kind
+of consumer is offered. It is versioned with the package. A release that
+changes a setting's meaning or a consumer's tool list says so in its notes.
 
-`test/consumers-code.test.ts` and `test/consumers-table.test.ts` pin the tool
-lists below, for the settings each row names. A change that adds a tool to one
-of those consumers changes those tests and this page in the same pull request.
-The tools that depend on an account's agent routes or on the data
-(`web_fetch`, `page`, `describe_columns`) are not pinned beyond what the rows
-say.
+`test/consumers-code.test.ts` pins the tool lists below, for the settings each
+row names. A change that adds a tool to one of those consumers changes that
+test and this page in the same pull request.
 
-## One primary corpus
+## One corpus: the code index
 
-A server reads one corpus by default, chosen at startup:
+A server reads the code index of one repository, chosen at startup: the
+repository at `CX_ROOT`, or the current directory. With a platform database
+(`--db`, or a stored login) the same index is kept there too, and `search`
+reads that copy.
 
-| corpus | how it is chosen |
-|---|---|
-| the code index | the default: the repository at `CX_ROOT`, or the current directory |
-| one table of an account | `CX_TABLE=<table>` with a platform database (`--db`) |
-
-Everything else stacks on top of that corpus with its own switch.
-
-## How much of the account a server reaches
-
-With a platform, a server reaches as much of the account as `CX_ACCOUNT_DATA`
-says:
-
-| `CX_ACCOUNT_DATA` | the server reaches |
-|---|---|
-| `account`, the default (also `1`, `true`, `yes`, `on`) | every database the key may see: the `tables` and `hydrate` tools, and the `database` argument of the query tools |
-| `database` (also `0`, `false`, `no`, `off`) | its own database only. Every table in it is described in the `sql` text, and `sql` and `join_keys` may join them |
-| `table` | the one table it was started for. The other tables of its database are not described, `join_keys` is not offered, and a `sql` statement that names one, bare or qualified (`hr.payroll`), is refused before it runs. The database's tables are listed for every statement, so a table made a moment ago is refused too |
-
-Any other value stops the server at startup. Whatever the key could see beyond
-the scope, the server does not reach.
+SuperGrep is code search only. The tables of an Infino account, and a local
+Infino database, are served by the Infino MCP server: see
+[Account data moved](#account-data-moved).
 
 ## Switches a consumer may set
 
 | variable | default | what it does |
 |---|---|---|
-| `CX_TABLE` | `chunks` | the table the server reads, for a table loaded by something other than `cx index` |
-| `CX_ACCOUNT_DATA` | `account` | how much of the account the server reaches, as above |
-| `CX_READ_ONLY` | off | `1` offers no tool that writes: `hydrate` and `hydrate_cancel` are not registered |
-| `CX_API_TOOLS` | off | `1` offers the platform's routes as tools (`table_card`, `validate`, and `cite` on the code index), and `sql` then carries no card or verdict of its own |
-| `CX_CARD_TIER` | `enriched` | the card folded into the `sql` text: `enriched`, or `lean` |
+| `CX_API_TOOLS` | off | `1` offers `cite`, the platform's citation pass, as a tool, on a server with an account |
 | `CX_MEMORY` | off | `1` recalls the database's memory beside the platform's searches |
-| `CX_WEB_FETCH` | off | `1` offers `web_fetch` on an account with the agent routes |
-| `CX_PLAYBOOK` | none | a playbook file whose bullets are added to the server's instructions |
-| `CX_STARTUP_CACHE_SECS` | 0 | how long the startup's reads of the database are kept, so a server restarted inside the window starts without asking again |
+| `CX_TABLE` | `chunks` | the name of the code index's table, here and on the platform. With a platform, a name the local index does not hold stops the server at startup |
 
 The indexing and search settings in [the reference](reference.md#configuration)
 (`CX_ROOT`, `CX_INDEX_DIR`, `CX_AUTO_INDEX`, `CX_AUTO_SYNC`, `CX_NO_EMBED` and
 the rest) are part of the contract as well.
-
-Two tools depend on the data rather than on a switch:
-
-- `describe_columns` is offered when a table's card maps its columns or names
-  the column that tells its kinds of row apart.
-- `page` is offered when the platform says a table's rows were made from
-  documents it can read back a page of.
 
 ## The tools each consumer is offered
 
 | consumer | settings | tools |
 |---|---|---|
 | code search, no account | none | `find`, `read`, `sql` |
-| code search with an account | `--db` or a stored login | `find`, `read`, `search`, `sql`, `join_keys`, `tables`, `hydrate`, `hydrate_status`, `hydrate_cancel` |
-| the same, read-only | `CX_READ_ONLY=1` | as above, without `hydrate` and `hydrate_cancel` |
-| a table of an account | `CX_TABLE` | `find`, `search`, `sql`, `join_keys`, `tables`, `hydrate`, `hydrate_status`, `hydrate_cancel` |
-| a hosted page over one database | `CX_TABLE`, `CX_ACCOUNT_DATA=database` | `find`, `search`, `sql`, `join_keys`, and `describe_columns` where the card allows |
-| an agent's own table | `CX_TABLE`, `CX_ACCOUNT_DATA=table` | `find`, `search`, `sql` |
+| code search with an account | `--db` or a stored login | `find`, `read`, `search`, `sql` |
+| the same, with the citation pass | `CX_API_TOOLS=1` | as above, and `cite` |
 
-`CX_API_TOOLS=1` adds `table_card` and `validate` to any consumer with an
-account, and `cite` on the code index.
+`find`, `search` and `sql` take the arguments they always took, less
+`database` and `table`, which reached the account's data.
 
-## Moving to the Infino MCP server
+## Account data moved
 
-SuperGrep is going back to one job, code search. The tools over an account's
-data and over a local Infino database are served by the Infino MCP server,
+The tools over an account's data and over a local Infino database are served
+by the Infino MCP server,
 [`@infino-ai/mcp-server`](https://www.npmjs.com/package/@infino-ai/mcp-server),
-under `infino_`-prefixed names, and that is where they are maintained. A
-future release of this package removes them here. Until then everything on
-this page works as described, and a server, hook or tool call that uses one
-of the rows below says so once on stderr.
+under `infino_`-prefixed names, and that is where they are maintained. They
+were removed here. To have code search and account data in one client, run
+the two servers side by side: `cx install` writes both entries when the
+machine has an account, the second one named `<name>-data` and serving the
+same database with the same key. By hand, the second server's entry, for a
+database of an account, is:
 
-`find`, `read`, `search` and `sql` over the code index stay, with or without
-an account, and so does `cite` under `CX_API_TOOLS`. To have code search and
-account data in one client, run the two servers side by side.
+```json
+"infino": { "command": "npx", "args": ["-y", "@infino-ai/mcp-server"],
+  "env": { "INFINO_MCP_URI": "https://<host>/<database>", "INFINO_API_KEY": "<your key>" } }
+```
 
-Settings:
+### Migration: the removed settings
+
+A server started with a removed setting never starts as a code-search server
+over something else. A setting that chose what the server served stops it at
+startup, with a message naming the setting and its replacement, and a
+non-zero exit. A setting that only added to the same code index is said in
+one line on stderr and the server starts.
 
 | here | in the Infino MCP server |
 |---|---|
@@ -102,17 +77,29 @@ Settings:
 | `CX_READ_ONLY` | `INFINO_MCP_READ_ONLY=1` |
 | `CX_WEB_FETCH` | `INFINO_MCP_WEB_FETCH=1` |
 | `CX_CARD_TIER` | removed, with no replacement |
-| `CX_MEMORY` | removed, with no replacement |
 | `CX_PLAYBOOK` | removed, with no replacement |
 | `CX_STARTUP_CACHE_SECS` | removed, with no replacement |
-| `cx hook memory` | removed, with no replacement |
 
-`CX_TABLE` moves only where it names a table that is not the code index.
-`--read-only` and `--playbook` on `cx mcp` are `CX_READ_ONLY` and
-`CX_PLAYBOOK` as flags and go with them. `cx hook memory` is the Stop hook
-`cx install` writes beside a platform entry.
+| started with | the server |
+|---|---|
+| `CX_TABLE` naming a table the code index does not hold, with a platform | stops |
+| `CX_LOCAL_DB` | stops |
+| `CX_ACCOUNT_DATA`, whatever its value | stops |
+| `CX_PLAYBOOK`, or `cx mcp --playbook` | stops |
+| `CX_READ_ONLY`, or `cx mcp --read-only` | says so and starts: no tool here writes |
+| `CX_WEB_FETCH` | says so and starts, without `web_fetch` |
+| `CX_CARD_TIER` | says so and starts: the `sql` text folds in the enriched card, or the lean one where the table has no enriched card |
+| `CX_STARTUP_CACHE_SECS` | says so and starts: the code table's card is read at each start |
 
-Tools, and the one argument of the tools that stay:
+`CX_TABLE` is removed only where it names a table that is not the code index:
+it still names the code index's own table. Memory did not move: `CX_MEMORY`,
+the recall it turns on beside a search, and the memory hook `cx install`
+writes beside a platform entry work as they did.
+
+### Migration: the removed tools
+
+Client allowlists and prompts that name these tools stop matching: the names
+gain `infino_`, and the server's name is the Infino MCP server's entry.
 
 | here | in the Infino MCP server |
 |---|---|
@@ -128,12 +115,12 @@ Tools, and the one argument of the tools that stay:
 | `web_fetch` | `infino_web_fetch` (with `INFINO_MCP_WEB_FETCH=1`) |
 | `database` | the `database` argument of `infino_find`, `infino_hybrid_search` and `infino_sql` |
 
-The second server's entry in a client's config, for a database of an account:
-
-```json
-"infino": { "command": "npx", "args": ["-y", "@infino-ai/mcp-server"],
-  "env": { "INFINO_MCP_URI": "https://<host>/<database>", "INFINO_API_KEY": "<your key>" } }
-```
+`database` is the argument of `find`, `search` and `sql` that reached another
+database of the account; `table` went with it. `CX_API_TOOLS=1` now adds
+`cite` alone, so `sql` keeps the code table's card in its text and the
+verdict on its rows under it. A `sql` statement runs over the code index, and
+no longer joins it with other tables of its database through a join gate or
+describes them in its text.
 
 ## What a plugin keeps to itself
 

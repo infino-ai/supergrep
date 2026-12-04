@@ -100,17 +100,16 @@ network.
 | `CX_NO_EMBED` | off | keyword-only mode (with `--db`, the platform copy is keyword-only too) |
 | `CX_NO_RECEIPT` | off | `1` turns off usage accounting - the per-call receipt on results and the `cx usage` ledger |
 | `CX_LOAD_JOB_MIN_CHUNKS` | `700` | the fewest chunks a write to a platform-embedded table sends by one load job instead of appends: a load job takes about 30 s to start and then embeds several times faster |
-| `CX_TABLE` | `chunks` | the hosted table the server reads, for a table loaded from object storage rather than built by `cx index` |
+| `CX_TABLE` | `chunks` | the name of the code index's table, here and on the platform. With a platform, the MCP server will not start over a name the local index does not hold |
 | `CX_DATABASE` | the directory's name | on the stored account, the database this repository's platform tools use: a checkout reading a shared index (one repository's default branch) names it. Naming one makes the checkout read-only on the platform unless `CX_PLATFORM_READ_ONLY=0` |
-| `CX_PLATFORM_READ_ONLY` | on with `CX_DATABASE`, else off | builds and syncs keep the local index alone and leave the platform's chunks table as it is, which the MCP `search` tool still reads (`cx search` reads the local index); the server registers no database; the memory hooks write nothing. `0` on whatever keeps a shared index current. The account's data tools (`hydrate`, `hydrate_cancel`) still load into the database they name |
-| `CX_LOCAL_DB` | unset | a folder holding an Infino database that another process writes (an agent's memory plugin, for example): the MCP server's `find`, `search`, `sql` and `read` run over its tables on this machine, with no account and no code index. `CX_TABLE` names the table a call reads when it names none; unset, `memory` when the database holds it, else its first table. A stored login is set aside; `--db` beside it is refused |
-| `CX_ACCOUNT_DATA` | `account` | how much of the account the server reaches: `account`, `database` or `table` (see [Building on SuperGrep](plugins.md)) |
+| `CX_PLATFORM_READ_ONLY` | on with `CX_DATABASE`, else off | builds and syncs keep the local index alone and leave the platform's chunks table as it is, which the MCP `search` tool still reads (`cx search` reads the local index); the server registers no database; the memory hooks write nothing. `0` on whatever keeps a shared index current |
 
-`CX_LOCAL_DB`, `CX_ACCOUNT_DATA` and `CX_TABLE` naming a table that is not
-the code index are moving to the Infino MCP server, and a future release
-removes them here: see
-[Moving to the Infino MCP server](plugins.md#moving-to-the-infino-mcp-server)
-for what replaces each.
+The settings over an account's data and over a local Infino database
+(`CX_LOCAL_DB`, `CX_ACCOUNT_DATA`, `CX_READ_ONLY`, `CX_WEB_FETCH`,
+`CX_CARD_TIER`, `CX_PLAYBOOK`, `CX_STARTUP_CACHE_SECS`, and
+`CX_TABLE` naming a table that is not the code index) were removed: that is
+the Infino MCP server's. [Account data moved](plugins.md#account-data-moved)
+lists what replaces each and what a server started with one does.
 
 Every result carries a **usage receipt**: the tokens it returned, the files
 it spanned, and a running session total. For the platform tools the receipt
@@ -158,7 +157,7 @@ The npm release (`npx -y @infino-ai/code-context mcp`) and the Claude Code
 plugin are the same server: with no `--db` it serves the directory it is
 started in on the stored account, once `cx login` has stored one, and every
 `path` a call names on the same account, each directory in its own database.
-`--db` pins one database instead, for a table loaded some other way.
+`--db` pins one database instead.
 
 ## What it is, and what it isn't
 
@@ -184,8 +183,8 @@ stack.
   through the Node binding locally, and the same table on an Infino platform
   database for `search`, written by the same builds and syncs. Where the
   platform embeds (the default), a write of many chunks (a build, or a large
-  sync) goes in one load job from this machine's disk (the `hydrate` tool's
-  upload path), which embeds them across the platform's hosts at once; a
+  sync) goes in one load job from this machine's disk, which embeds them
+  across the platform's hosts at once; a
   write of fewer than `CX_LOAD_JOB_MIN_CHUNKS` (700) is appended, which
   answers at once. A sync deletes the changed files' rows first. A load may
   cut a long chunk into passages; `search` returns one hit per chunk.

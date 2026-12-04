@@ -53,7 +53,7 @@ again on every turn it stays in the transcript. An index collapses it to the spa
 
 ![LogDx-CI: diagnosis score, context handed to the model, and score per 1k tokens, by method](docs/subagent/logdx.svg)
 
-For files that don't fit on your laptop - write them out to Parquet files in object storage and point SuperGrep at them without ever loading them onto your laptop ([how](#indexing-from-object-storage)). You can search them together with your code or laptop files using the same tools.
+For data that doesn't fit on your laptop, or that already sits in a bucket as Parquet or JSON, use the Infino MCP server beside this one ([how](#account-data-moved-to-the-infino-mcp-server)): it loads and queries the tables of an Infino account.
 
 ## What it saves
 
@@ -179,83 +179,16 @@ cx index --db https://api.supergrep.infino.ai/<database>
 
 `--embed-provider platform` (the default) has the platform fill that table's vectors with its own model, server-side; `local` embeds on this machine and ships the vectors instead.
 
-## Your data, through the same tools
+## Account data moved to the Infino MCP server
 
-The same plugin reaches every table in your Infino account, not only the directories it indexed. Signed in, the agent has three more tools and a `database` argument on the three it had:
-
-| tool | what it does |
-|---|---|
-| `tables` | What the account holds: every database with its tables; a table's columns, which are indexed for search and which the platform embeds, the column that names a row, and the table's card - statistics, sample rows and what each column means. |
-| `hydrate` | Load a dataset into a database of the account, from wherever it is: a bucket prefix the platform reads itself, files on your laptop, files on a machine you reach with `ssh`, or a prefix already in the database's storage. Parquet, CSV, NDJSON, Iceberg and parsed documents. The database is created if it is new; the load runs on the platform and `hydrate_status` follows it. |
-| `hydrate_status`, `hydrate_cancel` | Where a load stands; stop one. |
-
-`sql`, `search` and `find` take `database` (and `table`) to run over a table of the account instead of a repository - the statement, the ranked search and the exact match, with the platform's verdict on a statement's rows and its keys for a join, exactly as over code. So one session asks "which files call this" of the checkout and "which accounts moved the most money last quarter" of the data, through one MCP, and a question can span both.
-
-Nothing is configured per table or per database. Point the agent at a folder of CSVs, a Parquet export, a bucket, or a directory on a dev box, and ask it to load it; then ask questions. Files on your laptop or on a remote machine go straight into the database's storage over the platform's upload sessions (`ssh` is yours: the plugin runs one `find` and one `cat` per file over it and installs nothing there); a bucket is read in place and nothing is copied.
-
-### As a connector, with sign-in
-
-The same server runs over Streamable HTTP, as one URL that claude.ai, Claude Desktop, Claude Code and any other MCP client add as a remote connector:
-
-```sh
-cx mcp --http 9121 --db https://<platform> --sign-in https://<host>/.well-known/oauth-protected-resource/mcp
-```
-
-With `--sign-in`, every call carries an Infino account's key, and a call with none is told where to sign in (the OAuth resource metadata at that URL), which is how Claude knows to sign the person in. Every call then runs on that account's own databases. Without it, every session runs on the one account the process was started with (add `--read-only` for a URL shared with no sign-in).
-
-## Indexing from object storage
-
-For a corpus too big for your laptop - years of logs, a document dump, anything you already keep in a bucket as Parquet or JSON - leave it there, point the platform at the bucket, and it builds the index from there. Nothing is copied, nothing is downloaded to your machine, and no row passes through your laptop or through the API. The `hydrate` tool above does this from inside a session; the API it calls is below.
-
-**1. Grant read on your bucket** to Infino's service account - we give you its address - on the prefix you want indexed: `roles/storage.objectViewer` on GCS, `s3:GetObject` + `s3:ListBucket` on S3. Read only: the platform writes nothing there.
-
-**2. Submit the job.** One `POST`, naming the bucket and prefix, and it returns straight away - the build runs on the platform, not in the request:
-
-```bash
-curl -sS -X POST https://api.supergrep.infino.ai/v1/hydrate/<database> \
-  -H "authorization: Bearer $(cat ~/.infino/key)" \
-  -H 'content-type: application/json' \
-  -d '{
-        "table": "logs",
-        "source": { "kind": "bucket", "bucket": "<your-bucket>", "prefix": "exports/logs/" },
-        "fts":    [ { "column": "message" } ],
-        "embed":  { "column": "embedding", "source": ["message"] }
-      }'
-```
-
-(A database that lives in your own bucket can also read shards staged under its own `_source/` prefix: `"source": { "kind": "prefix", "prefix": "_source/logs/" }`.)
+SuperGrep is code search. The tools over the tables of an Infino account (`tables`, `hydrate` and the rest), and over a local Infino database, are served by the Infino MCP server, [`@infino-ai/mcp-server`](https://www.npmjs.com/package/@infino-ai/mcp-server), under `infino_`-prefixed names, and that is where they are maintained. To have code search and account data in one client, run the two servers side by side. `cx install` writes both entries when the machine has an account; by hand, the second one is:
 
 ```json
-{ "job": "hydrate/<customer>/<database>/logs", "state": "pending" }
+"infino": { "command": "npx", "args": ["-y", "@infino-ai/mcp-server"],
+  "env": { "INFINO_MCP_URI": "https://<host>/<database>", "INFINO_API_KEY": "<your key>" } }
 ```
 
-Leave `fts` and `embed` out and the job reads a sample and picks the roles itself. `columns` narrows which source columns are carried; `no_embed: true` builds no vector column at all.
-
-**3. Follow it.** The reply carries the state, how far it has got, the schema it settled on, and what it has cost so far:
-
-```bash
-curl -sS "https://api.supergrep.infino.ai/v1/hydrate/<database>?table=logs" \
-  -H "authorization: Bearer $(cat ~/.infino/key)"
-```
-
-States are `pending`, `running`, `cancelling`, `stopped`, `succeeded`, `failed`. A job that stopped - a cancel, or an outage that outlasted its budget - resumes from its own checkpoint rather than starting over:
-
-```bash
-# resume where it left off
-curl -sS -X POST https://api.supergrep.infino.ai/v1/hydrate/<database> -H "authorization: Bearer $(cat ~/.infino/key)" \
-  -H 'content-type: application/json' \
-  -d '{"table":"logs","source":{"kind":"bucket","bucket":"<your-bucket>","prefix":"exports/logs/"},"resume":true}'
-
-# stop a running job at its next commit boundary
-curl -sS -X DELETE "https://api.supergrep.infino.ai/v1/hydrate/<database>?table=logs" \
-  -H "authorization: Bearer $(cat ~/.infino/key)"
-```
-
-By default a job that fails for good drops its half-built table, so a partial table is never served; `"on_failure": "keep"` keeps what was committed.
-
-The table is then searchable like any other, and one question can span it and your code at once.
-
-Note: Hydrate API needs to be enabled per account. Contact support@infino.ai to enable.
+What replaced each tool and setting, and what a server started with a removed setting does, is in [Account data moved](docs/plugins.md#account-data-moved).
 
 ## Learn more
 
