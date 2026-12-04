@@ -773,7 +773,7 @@ describe("a sync with a platform database", () => {
     expect(remote.origin).toBe("hosted");
   });
 
-  it("no-ops on an unchanged tree with the listing, one read of the record, and no write", async () => {
+  it("no-ops on an unchanged tree with the listing, one read of each half of the record, and no write", async () => {
     const platform = fakePlatform();
     await build(platform);
     const beforeCalls = platform.calls.length;
@@ -782,8 +782,8 @@ describe("a sync with a platform database", () => {
     // Nothing written, so no platform cost is reported.
     expect((outcome as SyncResult).hosted).toBeUndefined();
     const calls = platform.calls.slice(beforeCalls);
-    expect(calls.map((c) => c.op)).toEqual(["list_tables", "query_sql"]);
-    expect(tableOf(calls[1])).toBe(RECORD_FILES_TABLE);
+    expect(calls.map((c) => c.op)).toEqual(["list_tables", "query_sql", "query_sql"]);
+    expect(calls.slice(1).map(tableOf).sort()).toEqual([RECORD_BUILD_TABLE, RECORD_FILES_TABLE].sort());
   });
 
   it("asks for a build when this machine has no record of the platform table", async () => {
@@ -1382,6 +1382,66 @@ describe("the platform's record of its table", () => {
     const fresh = await elsewhere((o) => indexRepo({ ...opts(), db: o.db, indexDirPath: o.dir }));
     expect(fresh.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
     expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
+  });
+
+  describe("asks for a build, and writes nothing, when a build elsewhere recreated the table with other settings", () => {
+    /** The fake embedder's vectors, twice as wide, under another model. */
+    const widerEmbedder: Embedder = {
+      embed: async (texts) => texts.map((t) => [...vectorFor(t), ...vectorFor(t)]),
+      embedToFloat32: async (texts) => {
+        const vectors = new Float32Array(texts.length * 2 * DIM);
+        texts.forEach((t, i) => vectors.set([...vectorFor(t), ...vectorFor(t)], i * 2 * DIM));
+        return { vectors, dim: 2 * DIM };
+      },
+      dim: async () => 2 * DIM,
+      provider: "fake",
+      model: "fake-32d",
+    };
+
+    /** Build x.txt=X here, x.txt=Y elsewhere with `other`, then sync this
+     * checkout with x.txt back at X: unchanged here, drifted on the record. */
+    const syncAfterBuildElsewhere = async (here: Partial<IndexOptions>, other: Partial<IndexOptions>) => {
+      const platform = fakePlatform();
+      writeFileSync(join(root, "x.txt"), "content X\n");
+      expect((await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, ...here })).hostedError).toBeUndefined();
+      writeFileSync(join(root, "x.txt"), "content Y\n");
+      expect((await elsewhere((o) => indexRepo({ root, db: o.db, hosted: platform.db(), indexDirPath: o.dir, ...other }))).hostedError).toBeUndefined();
+      writeFileSync(join(root, "x.txt"), "content X\n");
+      const before = platform.calls.length;
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, ...here });
+      return { outcome, platform, calls: platform.calls.slice(before) };
+    };
+    const reads = ["list_tables", "query_sql"];
+
+    it("vectors of another model and width", async () => {
+      const { outcome, platform, calls } = await syncAfterBuildElsewhere(
+        { embedProvider: "local", embedder: fakeEmbedder },
+        { embedProvider: "local", embedder: widerEmbedder },
+      );
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/rebuilt elsewhere .*fake-32d \(32d\).*fake-16d \(16d\)/);
+      // The other checkout's x.txt stays; no delete, no append of 16-wide vectors.
+      expect(calls.every((c) => reads.includes(c.op))).toBe(true);
+      expect(platform.rows().map((r) => r.path)).toEqual(["x.txt"]);
+      expect(chunkAppends(platform.calls).at(-1)!.ipc!.schema.fields.find((f) => f.name === "embedding")!.type.listSize).toBe(2 * DIM);
+    });
+
+    it("another analyzer", async () => {
+      const { outcome, calls } = await syncAfterBuildElsewhere({ embedProvider: "platform" }, { embedProvider: "platform", analyzer: "standard" });
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/analyzer: recorded standard, here ascii_lower/);
+      expect(calls.every((c) => reads.includes(c.op))).toBe(true);
+    });
+
+    it("but not when it kept the same ones: the sync re-applies the drift", async () => {
+      const { outcome, platform } = await syncAfterBuildElsewhere(
+        { embedProvider: "local", embedder: fakeEmbedder },
+        { embedProvider: "local", embedder: fakeEmbedder },
+      );
+      expect(outcome.action).toBe("synced");
+      expect(platform.rows().map((r) => r.path)).toEqual(["x.txt"]);
+      expect(chunkAppends(platform.calls).at(-1)!.ipc!.schema.fields.find((f) => f.name === "embedding")!.type.listSize).toBe(DIM);
+    });
   });
 
   describe("after a sync that stopped while moving the carrier of a duplicated content", () => {

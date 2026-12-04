@@ -793,15 +793,8 @@ interface RecordFiles {
  * there is none, or none this version can use. */
 async function readRecord(hosted: HostedDb, tables: string[]): Promise<{ manifest: Manifest; files: RecordFiles } | undefined> {
   if (!tables.includes(RECORD_BUILD_TABLE) || !tables.includes(RECORD_FILES_TABLE)) return undefined;
-  const build = await hosted.querySql(`SELECT manifest FROM ${RECORD_BUILD_TABLE}`);
-  if (build.length !== 1) return undefined;
-  let manifest: Manifest;
-  try {
-    manifest = JSON.parse(String(build[0].manifest)) as Manifest;
-  } catch {
-    return undefined;
-  }
-  if (manifest.version !== INDEX_FORMAT_VERSION || manifest.table !== TABLE || manifest.origin !== "hosted") return undefined;
+  const manifest = await readRecordManifest(hosted);
+  if (!manifest) return undefined;
   const total = Number((await hosted.querySql(`SELECT COUNT(*) AS n FROM ${RECORD_FILES_TABLE}`))[0]?.n ?? 0);
   const state = emptyFileState();
   const hashes = new Map<string, Set<string>>();
@@ -812,6 +805,34 @@ async function readRecord(hosted: HostedDb, tables: string[]): Promise<{ manifes
     read += rows.length;
   }
   return read === total ? { manifest, files: { state, held: recordHeld(state, hashes) } } : undefined;
+}
+
+/** The record's build row: the manifest of the build that loaded the chunks
+ * table, or `undefined` when there is not exactly one this version can use. */
+async function readRecordManifest(hosted: HostedDb): Promise<Manifest | undefined> {
+  const build = await hosted.querySql(`SELECT manifest FROM ${RECORD_BUILD_TABLE}`);
+  if (build.length !== 1) return undefined;
+  let manifest: Manifest;
+  try {
+    manifest = JSON.parse(String(build[0].manifest)) as Manifest;
+  } catch {
+    return undefined;
+  }
+  if (manifest.version !== INDEX_FORMAT_VERSION || manifest.table !== TABLE || manifest.origin !== "hosted") return undefined;
+  return manifest;
+}
+
+/** How the chunks table the record describes differs from the one `local`
+ * (this machine's platform manifest) says it loaded: its vectors, who fills
+ * them and at what width, or its analyzer. `undefined` when it does not. A
+ * build elsewhere that recreated the table with other settings leaves the two
+ * apart, and rows encoded for the old table do not fit the new one. */
+function recordedTableMoved(recorded: Manifest, local: Manifest): string | undefined {
+  const vectorsOf = (m: Manifest) =>
+    m.vectors === "ready" ? `${m.embedder?.provider ?? "?"}/${m.embedder?.model ?? "?"}${m.embedder?.dim !== undefined ? ` (${m.embedder.dim}d)` : ""}` : `vectors ${m.vectors}`;
+  if (vectorsOf(recorded) !== vectorsOf(local)) return `vectors: recorded ${vectorsOf(recorded)}, here ${vectorsOf(local)}`;
+  if (analyzerOf(recorded) !== analyzerOf(local)) return `analyzer: recorded ${analyzerOf(recorded)}, here ${analyzerOf(local)}`;
+  return undefined;
 }
 
 /** The files the record holds, read page by page to its end: a sync reads it
@@ -1502,6 +1523,10 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   let platformManifest: Manifest | undefined;
   let platformClientVectors = false;
   let platformTables: string[] = [];
+  // Whether the platform keeps its record of the table, and the files it
+  // records when it does.
+  let platformRecorded = false;
+  let recordedFiles: RecordFiles | undefined;
   if (hosted) {
     platformManifest = readPlatformManifest(indexDirPath);
     if (!platformManifest) {
@@ -1546,16 +1571,27 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     if (opts.analyzer !== undefined && opts.analyzer !== recordedAnalyzer) {
       return rebuildRequired(`analyzer changed (platform table: ${recordedAnalyzer}, current: ${opts.analyzer})`);
     }
+    // The checks above read this machine's manifest of the table; the
+    // record's build row says how the table was built last, by whichever
+    // checkout. One recreated elsewhere with other vectors or another
+    // analyzer takes no rows encoded for the old one, so only a build can
+    // bring this machine to it. Read beside the record's files, in one round.
+    platformRecorded = platformTables.includes(RECORD_BUILD_TABLE) && platformTables.includes(RECORD_FILES_TABLE);
+    if (platformRecorded) {
+      const [recordedBuild, files] = await Promise.all([readRecordManifest(hosted), readRecordFiles(hosted)]);
+      if (!recordedBuild) return rebuildRequired(`the platform's record of the ${TABLE} table has no build this version reads - a build reloads it`);
+      const moved = recordedTableMoved(recordedBuild, platformManifest);
+      if (moved) return rebuildRequired(`the platform table was rebuilt elsewhere with other settings (${moved}) - a build brings this index to it`);
+      recordedFiles = files;
+    }
   }
 
-  // Whether the platform keeps its record of the table; one loaded before it
-  // did is given the whole record by this sync.
-  const platformRecorded = platformTables.includes(RECORD_BUILD_TABLE) && platformTables.includes(RECORD_FILES_TABLE);
   // The platform's table is diffed against its record, not against this
   // machine's state: another checkout's build or sync, finished or stopped
   // partway, may have moved it since. A path the two disagree on is diffed
-  // as unapplied, and re-applied to both tables.
-  const recordedFiles = hosted && platformRecorded ? await readRecordFiles(hosted) : undefined;
+  // as unapplied, and re-applied to both tables. A table with no record yet
+  // (one loaded before the platform kept one) is given the whole record by
+  // this sync.
   const drift = recordedFiles ? recordDrift(prev, recordedFiles.state) : [];
   const base = drift.length > 0 ? markUnapplied(prev, drift) : prev;
   // The copies whose chunks both tables hold: canonical in this machine's
