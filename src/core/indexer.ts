@@ -861,6 +861,9 @@ async function readRecordManifest(hosted: HostedDb): Promise<Manifest | undefine
   // JSON that parses to null, a number or a list is no manifest either.
   if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) return undefined;
   if (manifest.version !== INDEX_FORMAT_VERSION || manifest.table !== TABLE || manifest.origin !== "hosted") return undefined;
+  // An analyzer no version writes would be copied into this machine's
+  // platform manifest by a build from the record, and never compare equal.
+  if (manifest.analyzer !== undefined && !isAnalyzer(manifest.analyzer)) return undefined;
   return manifest;
 }
 

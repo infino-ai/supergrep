@@ -1140,6 +1140,32 @@ describe("the platform's record of its table", () => {
     }
   });
 
+  it("is reloaded, not trusted, when its build row names an analyzer no version writes", async () => {
+    for (const analyzer of [{}, "whitespace", null]) {
+      const platform = fakePlatform();
+      await build(platform);
+      const [row] = platform.record(RECORD_BUILD_TABLE)!;
+      row.manifest = JSON.stringify({ ...(JSON.parse(String(row.manifest)) as Manifest), analyzer });
+
+      const before = platform.calls.length;
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/no build this version reads/);
+      expect(platform.calls.slice(before).some((c) => c.op !== "list_tables" && c.op !== "query_sql")).toBe(false);
+
+      // A build elsewhere reloads the table rather than copying the analyzer,
+      // and that machine's next sync, and this one's, find nothing to do.
+      await elsewhere(async (other) => {
+        const reloaded = await indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" });
+        expect(reloaded.hostedError).toBeUndefined();
+        expect(reloaded.hosted!.fromRecord).toBeUndefined();
+        expect((await syncRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" })).action).toBe("noop");
+      });
+      expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+    }
+  });
+
   it("replaces a table under its names that is not its record, with a warning naming it, and its own record without one", async () => {
     const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const warned = (): string[] => warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("does not read as this index's record"));
