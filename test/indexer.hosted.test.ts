@@ -781,6 +781,8 @@ describe("a sync with a platform database", () => {
     const beforeCalls = platform.calls.length;
     const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
     expect(outcome.action).toBe("noop");
+    // Nothing written, so no platform cost is reported.
+    expect((outcome as SyncResult).hosted).toBeUndefined();
     const calls = platform.calls.slice(beforeCalls);
     expect(calls.map((c) => c.op)).toEqual(["list_tables", "query_sql"]);
     expect(tableOf(calls[1])).toBe(RECORD_FILES_TABLE);
@@ -1118,6 +1120,11 @@ describe("the platform's record of its table", () => {
     expect(outcome.action).toBe("noop");
     expect(Object.keys(recorded(platform)).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
     expect(platform.record(RECORD_BUILD_TABLE)).toHaveLength(1);
+    // Its writes are the sync's cost: two creates, the files' append, the
+    // build row's append.
+    expect((outcome as SyncResult).hosted).toMatchObject({ appendCalls: 2 });
+    expect((outcome as SyncResult).hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * 4);
+    expect((outcome as SyncResult).hosted!.loadWallMs).toBeGreaterThanOrEqual(0);
   });
 
   it("keeps a path a sync did not finish marked, so a build elsewhere re-applies it", async () => {
@@ -1187,7 +1194,11 @@ describe("the platform's record of its table", () => {
 
     // The copy that carries no chunks goes: no chunk moves, its record row does.
     unlinkSync(join(root, "z.txt"));
-    expect((await syncRepo(opts())).action).toBe("noop");
+    const dropped = (await syncRepo(opts())) as SyncResult;
+    expect(dropped.action).toBe("noop");
+    // The record's two deletes are billed, with no append.
+    expect(dropped.hosted).toMatchObject({ appendCalls: 0 });
+    expect(dropped.hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * 2);
     expect(Object.keys(recorded(platform))).toEqual(["a.txt"]);
     expect(platform.rows().map((r) => r.path)).toEqual(["a.txt"]);
 

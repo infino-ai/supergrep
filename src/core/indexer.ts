@@ -1506,10 +1506,15 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   const reconciled = recordPaths(base, diff.next, touched);
 
   if (touched.length === 0) {
-    if (hosted && platformManifest && !platformRecorded) {
-      await writeRecord(hosted, platformTables, diff.next, platformManifest, newHostedMeter());
-    } else if (hosted && platformManifest && reconciled.length > 0) {
-      await recordApplied(hosted, reconciled, diff.next, newHostedMeter());
+    // No chunk moves, but the record may still be written: its cost is the
+    // sync's, reported like any other platform write.
+    let recordStats: HostedLoadStats | undefined;
+    if (hosted && platformManifest && (!platformRecorded || reconciled.length > 0)) {
+      const tRecord = performance.now();
+      const meter = newHostedMeter();
+      if (!platformRecorded) await writeRecord(hosted, platformTables, diff.next, platformManifest, meter);
+      else await recordApplied(hosted, reconciled, diff.next, meter);
+      recordStats = { ...meter, loadWallMs: Math.round(performance.now() - tRecord) };
     }
     writeFileState(indexDirPath, diff.next); // refresh stat fingerprints
     // Files added or removed *beyond* the cap never show up in the diff (the
@@ -1535,6 +1540,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
       ...ignoredDirs,
       vectors: manifest.vectors,
       tookMs: Math.round(performance.now() - t0),
+      ...(recordStats ? { hosted: recordStats } : {}),
     };
   }
 
