@@ -1113,6 +1113,28 @@ describe("the platform's record of its table", () => {
     expect((JSON.parse(String(row.manifest)) as Manifest).vectors).toBe("none");
   });
 
+  it("is reloaded, not trusted, when its build row is null, not an object, or not JSON", async () => {
+    for (const stored of ["null", "42", "{not json"]) {
+      const platform = fakePlatform();
+      await build(platform);
+      platform.record(RECORD_BUILD_TABLE)![0].manifest = stored;
+
+      // This machine's sync cannot vouch for the table, and writes nothing.
+      const before = platform.calls.length;
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/no build this version reads/);
+      expect(platform.calls.slice(before).some((c) => c.op !== "list_tables" && c.op !== "query_sql")).toBe(false);
+
+      // A build elsewhere reloads the table and writes a record it reads.
+      const reloaded = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      expect(reloaded.hostedError).toBeUndefined();
+      expect(reloaded.hosted!.fromRecord).toBeUndefined();
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+      expect((JSON.parse(String(platform.record(RECORD_BUILD_TABLE)![0].manifest)) as Manifest).origin).toBe("hosted");
+    }
+  });
+
   it("is given to a table loaded before the platform kept one, by its next sync", async () => {
     const platform = fakePlatform();
     await build(platform);

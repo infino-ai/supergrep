@@ -818,6 +818,8 @@ async function readRecordManifest(hosted: HostedDb): Promise<Manifest | undefine
   } catch {
     return undefined;
   }
+  // JSON that parses to null, a number or a list is no manifest either.
+  if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) return undefined;
   if (manifest.version !== INDEX_FORMAT_VERSION || manifest.table !== TABLE || manifest.origin !== "hosted") return undefined;
   return manifest;
 }
