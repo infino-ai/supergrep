@@ -11,7 +11,7 @@
 // one diff to both tables at once. The local side is a real engine catalog in
 // a temp dir; a fake answers every `/v1/<op>/<db>` route on the platform side.
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as arrow from "apache-arrow";
@@ -1135,6 +1135,43 @@ describe("the platform's record of its table", () => {
     expect(stats.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
     expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(1);
     expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).not.toContain("");
+  });
+
+  it("follows a duplicate's own changes, so a copy that comes back is applied from the record", async () => {
+    const platform = fakePlatform();
+    const opts = () => ({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" as const });
+    writeFileSync(join(root, "a.txt"), "identical content\n");
+    writeFileSync(join(root, "z.txt"), "identical content\n");
+    await indexRepo(opts());
+    expect(Object.keys(recorded(platform)).sort()).toEqual(["a.txt", "z.txt"]);
+
+    // The copy that carries no chunks goes: no chunk moves, its record row does.
+    unlinkSync(join(root, "z.txt"));
+    expect((await syncRepo(opts())).action).toBe("noop");
+    expect(Object.keys(recorded(platform))).toEqual(["a.txt"]);
+    expect(platform.rows().map((r) => r.path)).toEqual(["a.txt"]);
+
+    unlinkSync(join(root, "a.txt"));
+    expect((await syncRepo(opts())).action).toBe("synced");
+    expect(recorded(platform)).toEqual({});
+    expect(platform.rows()).toEqual([]);
+
+    // Against a record still naming z.txt, the copy would read as applied.
+    writeFileSync(join(root, "z.txt"), "identical content\n");
+    const stats = await elsewhere((other) => indexRepo({ ...opts(), db: other.db, indexDirPath: other.dir }));
+    expect(stats.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
+    expect(platform.rows().map((r) => r.path)).toEqual(["z.txt"]);
+  });
+
+  it("records a duplicate a build elsewhere finds, without touching the chunks table", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    copyFileSync(join(root, "src", "small0.txt"), join(root, "src", "zz-copy.txt"));
+    const before = platform.calls.length;
+    const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(stats.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    expect(platform.calls.slice(before).filter((c) => !isRecordCall(c) && c.op !== "list_tables" && c.op !== "query_sql")).toEqual([]);
+    expect(Object.keys(recorded(platform)).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt", "src/zz-copy.txt"]);
   });
 });
 

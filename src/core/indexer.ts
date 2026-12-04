@@ -542,6 +542,19 @@ function effectiveDiff(
   return { added, changed, deleted };
 }
 
+/** The paths whose row in the platform's record (RECORD_FILES_TABLE) moves
+ * from `prev` to `next`: the paths whose chunks move (`touched`, first), and
+ * every other path that came, went or changed hash. The record holds every
+ * file of the tree, duplicates included, so a copy that carries no chunks
+ * still has to reach it: a record left naming a deleted copy would read as
+ * holding that content when the copy comes back, and nothing would apply it. */
+function recordPaths(prev: FileState, next: FileState, touched: string[]): string[] {
+  const paths = new Set(touched);
+  for (const [path, entry] of Object.entries(next.files)) if (prev.files[path]?.hash !== entry.hash) paths.add(path);
+  for (const path of Object.keys(prev.files)) if (next.files[path] === undefined) paths.add(path);
+  return [...paths];
+}
+
 /** Walk the tree and spool every chunk to the spill. The whole tree spools
  * before any table is touched, in both places, so the previous index serves
  * queries all through the walk, and a failure here (full disk, racing
@@ -873,6 +886,7 @@ async function applyRecordDiff(
 ): Promise<HostedLoadStats> {
   const effective = effectiveDiff(recorded, scanned.fileState);
   const touched = [...effective.added, ...effective.changed, ...effective.deleted];
+  const reconciled = recordPaths(recorded, scanned.fileState, touched);
   let chunksAdded = 0;
   if (touched.length > 0) {
     await recordApplying(hosted, touched, meter);
@@ -899,8 +913,9 @@ async function applyRecordDiff(
     } finally {
       subset.release();
     }
-    await recordApplied(hosted, touched, scanned.fileState, meter);
   }
+  // Every file's row, duplicates' too, though only `touched` moved chunks.
+  if (reconciled.length > 0) await recordApplied(hosted, reconciled, scanned.fileState, meter);
   return { ...meter, loadWallMs: Math.round(performance.now() - tLoad), fromRecord: { files: touched.length, chunks: chunksAdded } };
 }
 
@@ -1464,10 +1479,16 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   // Whether the platform keeps its record of the table; one loaded before it
   // did is given the whole record by this sync.
   const platformRecorded = platformTables.includes(RECORD_BUILD_TABLE) && platformTables.includes(RECORD_FILES_TABLE);
+  const touched = [...effective.added, ...effective.changed, ...effective.deleted];
+  // The record's rows follow every file, duplicates included; only `touched`
+  // moves chunks.
+  const reconciled = recordPaths(prev, diff.next, touched);
 
-  if (effective.added.length === 0 && effective.changed.length === 0 && effective.deleted.length === 0) {
+  if (touched.length === 0) {
     if (hosted && platformManifest && !platformRecorded) {
       await writeRecord(hosted, platformTables, diff.next, platformManifest, newHostedMeter());
+    } else if (hosted && platformManifest && reconciled.length > 0) {
+      await recordApplied(hosted, reconciled, diff.next, newHostedMeter());
     }
     writeFileState(indexDirPath, diff.next); // refresh stat fingerprints
     // Files added or removed *beyond* the cap never show up in the diff (the
@@ -1542,7 +1563,6 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     // runs; the local block is one synchronous stretch, so same-process
     // readers never see the deletes without the appends.
     onPhase?.("commit-text");
-    const touched = [...effective.added, ...effective.changed, ...effective.deleted];
     const predicates = stalePredicates(touched);
     // The platform's record says these paths are being applied before the
     // table sees any of it, so a sync that stops partway is re-applied from
@@ -1586,7 +1606,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
         platformCounts = await Promise.all([hosted.querySql(PLATFORM_COUNTS_SQL), hosted.querySql(PLATFORM_LANGUAGES_SQL)]);
         // The record last: until it says the paths are applied, the next
         // build or sync anywhere re-applies them.
-        if (platformRecorded) await recordApplied(hosted, touched, diff.next, recordMeter);
+        if (platformRecorded) await recordApplied(hosted, reconciled, diff.next, recordMeter);
         else await writeRecord(hosted, platformTables, diff.next, platformManifest, recordMeter);
         if (hostedStats) hostedStats = withMeter(hostedStats, recordMeter);
       }
