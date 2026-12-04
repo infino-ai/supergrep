@@ -521,12 +521,17 @@ function pathsThatMayHoldRows(files: Record<string, FileEntry>): Set<string> {
  *     copy went away and this one was PROMOTED. The hash is identical, so a
  *     hash comparison cannot see it; only canonical membership can. Miss this
  *     and deleting one of two identical files removes that content from the
- *     index while a copy of the file is still sitting in the tree. */
+ *     index while a copy of the file is still sitting in the tree.
+ *
+ * `beforeCanonical` names the paths whose chunks the tables already hold,
+ * when that is not `prev`'s canonical set: a `prev` with paths marked
+ * unapplied makes a copy of theirs look canonical though no table holds its
+ * chunks. */
 function effectiveDiff(
   prev: FileState,
   next: FileState,
+  beforeCanonical: Set<string> = canonicalPaths(prev.files),
 ): { added: string[]; changed: string[]; deleted: string[] } {
-  const beforeCanonical = canonicalPaths(prev.files);
   const beforeRows = pathsThatMayHoldRows(prev.files);
   const after = canonicalPaths(next.files);
   const added: string[] = [];
@@ -1497,8 +1502,17 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   // machine's state: another checkout's build or sync, finished or stopped
   // partway, may have moved it since. A path the two disagree on is diffed
   // as unapplied, and re-applied to both tables.
-  const drift = hosted && platformRecorded ? recordDrift(prev, await readRecordFiles(hosted)) : [];
+  const recordedFiles = hosted && platformRecorded ? await readRecordFiles(hosted) : undefined;
+  const drift = recordedFiles ? recordDrift(prev, recordedFiles) : [];
   const base = drift.length > 0 ? markUnapplied(prev, drift) : prev;
+  // The copies whose chunks both tables hold: canonical in this machine's
+  // state and in the record alike. Taken before the marks, which would
+  // promote an unchanged copy of a marked path that neither table holds.
+  const held = canonicalPaths(prev.files);
+  if (recordedFiles) {
+    const recordedCanonical = canonicalPaths(recordedFiles.files);
+    for (const path of held) if (!recordedCanonical.has(path)) held.delete(path);
+  }
 
   // Sweep crash leftovers on every sync, INCLUDING ones about to no-op: on an
   // unchanging repo the no-op path is the only code that ever runs again, and
@@ -1527,7 +1541,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   // paths that carry chunks, which is one path per distinct content. Re-express
   // it over those, so a duplicate never costs a chunk and a promoted copy is
   // not mistaken for an unchanged one.
-  const effective = effectiveDiff(base, diff.next);
+  const effective = effectiveDiff(base, diff.next, held);
   const touched = [...effective.added, ...effective.changed, ...effective.deleted];
   // The record's rows follow every file, duplicates included; only `touched`
   // moves chunks.

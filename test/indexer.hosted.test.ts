@@ -1316,6 +1316,34 @@ describe("the platform's record of its table", () => {
     expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
   });
 
+  it("promotes a copy that carries its content in neither table when a sync re-applies the drifted ones", async () => {
+    const platform = fakePlatform();
+    const opts = () => ({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" as const });
+    for (const name of ["a.txt", "b.txt", "z.txt"]) writeFileSync(join(root, name), "content X\n");
+    await indexRepo(opts());
+
+    // Another checkout moves a.txt to Y: X is carried by b.txt there, by
+    // a.txt here, and by z.txt in neither.
+    writeFileSync(join(root, "a.txt"), "content Y\n");
+    await elsewhere((o) => indexRepo({ ...opts(), db: o.db, indexDirPath: o.dir }));
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "b.txt"]);
+
+    // This checkout moves both carriers of X away: z.txt is the copy left.
+    writeFileSync(join(root, "a.txt"), "content Z\n");
+    writeFileSync(join(root, "b.txt"), "content Z\n");
+    const outcome = (await syncRepo(opts())) as SyncResult;
+    expect(outcome.action).toBe("synced");
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
+    expect(localPaths(db)).toEqual(["a.txt", "z.txt"]);
+    const state = readFileState(dir)!;
+    expect(recorded(platform)).toEqual({ "a.txt": state.files["a.txt"].hash, "b.txt": state.files["b.txt"].hash, "z.txt": state.files["z.txt"].hash });
+
+    expect((await syncRepo(opts())).action).toBe("noop");
+    const fresh = await elsewhere((o) => indexRepo({ ...opts(), db: o.db, indexDirPath: o.dir }));
+    expect(fresh.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
+  });
+
   it("records a duplicate a build elsewhere finds, without touching the chunks table", async () => {
     const platform = fakePlatform();
     await build(platform);
