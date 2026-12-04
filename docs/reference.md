@@ -13,8 +13,8 @@ server are still named `code-context`.
 | `sql` | local, or platform when a statement embeds | read-only SQL over the index, with `bm25_search`, `hybrid_search`, `vector_search` and `token_match` as table functions | counts, rankings and aggregates over the whole repository in one query |
 | `read` | local | the numbered lines of the files named, several files in one call, from the index; `from` and `to` cut to a range, and a long file comes back a page at a time | after the index has named the files: every one of them at once, in place of one read per file |
 
-`search` is registered when the server has an account (`install
---platform`, or `--db` by hand); without one the server is `find`, plain
+`search` is registered when the server has an account (`cx login`, or
+`--db` by hand); without one the server is `find`, plain
 `sql` and `read` over the local index. `find`, `search` and `sql` take an
 optional `path` (an absolute repository root) so one server can serve
 several repositories in a session, each with its own local index. Each of
@@ -55,8 +55,8 @@ never drift. `find` and plain `sql` read the local copy; `search`, and a
 embedding is computed. Without an account the server is the local keyword
 index alone, and nothing leaves the machine: no account, no key, no
 telemetry. A stored key alone is not an account here: the person has to have
-agreed to the upload (`cx login --platform` asks; `cx login --yes` for a key
-you already had), and until then the server says which tools are off and
+agreed to the upload (`cx login` asks; `cx login --yes` agrees for a key
+piped in or already stored), and until then the server says which tools are off and
 what turns them on.
 
 The keyword index commits first - about a second on a 3,000-chunk
@@ -114,11 +114,12 @@ model's side is on your own model bill as usual.
 ## CLI
 
 ```
-cx login --platform <url>    get a free account (asks first), store its key at mode 600: every directory has search too
-cx login --db <url> --yes < key   store a key you already have, agreed to uploads
+cx login --api-key-file <f>  sign in to Infino Cloud (https://api.platform.infino.ws) with an API key created in its
+                             console at https://platform.infino.ws; asks before uploads, stores the key at mode 600
+cx login --yes < keyfile     the same with the key piped in, agreed to uploads (--db <url> for another platform)
 cx login --show | --logout   what is stored / forget the key
 cx install                   write this repository's MCP entry into .mcp.json, for clients other than the plugin
-                             (--platform <url> signs up too; --local-only: find and plain sql, nothing uploaded)
+                             (--local-only: find and plain sql, nothing uploaded)
 cx index [path]           sync the index (incremental; --full rebuilds, --watch follows edits)
 cx find <text>            every line containing the exact text, path:line  (-i, -c per-file counts, --limit)
 cx search <query>         exact terms + meaning, one ranked pass           (-k hits, --lines for the matching lines only)

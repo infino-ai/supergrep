@@ -13,11 +13,10 @@ a few business days and will keep you updated on the fix.
 
 SuperGrep has two modes, and they have different data-handling properties.
 Which one you are in is your own choice: no account for the first; `cx
-login --platform` (which asks you first), `cx login --yes` with a key you
-have, or `--db` by hand for the second. The agent is never the one who
-agrees: the server tells the model to hand the sign-in to you rather than
-run it, and the sign-in asks at the terminal before it creates or sends
-anything.
+login` with an API key from the Infino Cloud console (it asks you first, or
+takes `--yes`), or `--db` by hand for the second. The agent is never the one
+who agrees: the server tells the model to hand the sign-in to you rather
+than run it, and the sign-in asks at the terminal before it sends anything.
 
 **Local-only (no account):** everything runs **locally** -
 indexing, storage (`.infino/` in your repo), and the tools it gives you,
@@ -57,9 +56,10 @@ it) and do not pass `--db`.
   or platform. Global git excludes and `.git/info/exclude` are NOT read -
   keep secrets ignored in-repo if you rely on this. Add `.infino/` to your
   `.gitignore` to keep the local index out of commits.
-- The free account created by `login --platform` asks for no email and no
-  card, so the key it stores at `~/.infino/key` (mode 600) is the only
-  thing that identifies you: back it up.
+- `cx login` stores the API key at `~/.infino/key` (mode 600). Keys are
+  created, rotated and revoked in the Infino Cloud console at
+  https://platform.infino.ws. A key stored by an earlier version for a host
+  this version does not use is ignored, never sent elsewhere.
 
 ## Supported versions
 
