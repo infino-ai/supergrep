@@ -269,22 +269,6 @@ describe("the chunks table with the platform up", () => {
     await expectChunksText(s);
   });
 
-  it("ask hands the question to the platform's loop over the code table and returns its rows as hits", async () => {
-    const r = await call(s, "ask", { question: "where is f defined?" });
-    expect(r.ok).toBe(true);
-    expect(r.ops).toContain("sub_agent");
-    expect(s.sent.filter((x) => x.op === "sub_agent").at(-1)?.body).toMatchObject({
-      question: "where is f defined?",
-      table: TABLE,
-      max_turns: 4,
-      max_wall_secs: 120,
-    });
-    const value = r.value as { hits: Array<{ path: string }>; sql: string; index: string };
-    expect(value.hits.map((h) => h.path)).toEqual([CHUNK.path]);
-    expect(value.sql).toContain("FROM chunks");
-    expect(value.index).toBe("platform");
-  });
-
   it("find answers from the local side with no platform request at all", async () => {
     const { ok, value, ops } = await call(s, "find", { query: "body" });
     expect(ok).toBe(false);
@@ -360,6 +344,22 @@ describe("the chunks table with the platform up", () => {
 
   it("sent no write and left no manifest", () => {
     expectNothingBuilt(s);
+  });
+
+  it("ask hands the question to the platform's loop over the code table and returns its rows as hits", async () => {
+    const r = await call(s, "ask", { question: "where is f defined?" });
+    expect(r.ok).toBe(true);
+    expect(r.ops).toContain("sub_agent");
+    expect(s.sent.filter((x) => x.op === "sub_agent").at(-1)?.body).toMatchObject({
+      question: "where is f defined?",
+      table: TABLE,
+      max_turns: 4,
+      max_wall_secs: 120,
+    });
+    const value = r.value as { hits: Array<{ path: string }>; sql: string; index: string };
+    expect(value.hits.map((h) => h.path)).toEqual([CHUNK.path]);
+    expect(value.sql).toContain("FROM chunks");
+    expect(value.index).toBe("platform");
   });
 });
 
