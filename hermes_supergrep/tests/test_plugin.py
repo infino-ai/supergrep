@@ -407,6 +407,15 @@ def test_register_gives_hermes_the_instructions_as_system_prompt_sections():
     assert not instructions.register(OlderHermesCtx(), lambda: ["first"])
 
 
+def test_hermes_tools_are_named_in_front_of_the_servers_instructions():
+    text = instructions.for_hermes("line\n" * 3000)
+    assert text.startswith(instructions.HERMES_TOOLS)
+    assert instructions.parts(text)[0].startswith(instructions.HERMES_TOOLS)
+    for tool in ("read_file", "search_files", "terminal", "execute_code"):
+        assert tool in instructions.HERMES_TOOLS
+    assert instructions.for_hermes("") == ""
+
+
 def test_the_answer_serves_the_sessions_of_the_next_minutes(monkeypatch):
     calls = []
 
@@ -416,8 +425,8 @@ def test_the_answer_serves_the_sessions_of_the_next_minutes(monkeypatch):
 
     settings = config.Settings(repos=(Path("/nowhere"),), client_js=Path("/nowhere/cli.js"), node="node")
     monkeypatch.setattr(instructions, "_cache", {})
-    assert instructions.current(lambda: settings, fetch) == [INSTRUCTIONS]
-    assert instructions.current(lambda: settings, fetch) == [INSTRUCTIONS]
+    assert instructions.current(lambda: settings, fetch) == [instructions.for_hermes(INSTRUCTIONS)]
+    assert instructions.current(lambda: settings, fetch) == [instructions.for_hermes(INSTRUCTIONS)]
     assert len(calls) == 1
 
 
@@ -435,9 +444,9 @@ def test_an_empty_answer_is_kept_only_briefly(monkeypatch):
     clock[0] += instructions.EMPTY_CACHE_S - 1
     assert instructions.current(lambda: settings, fetch) == []
     clock[0] += 2
-    assert instructions.current(lambda: settings, fetch) == [INSTRUCTIONS]
+    assert instructions.current(lambda: settings, fetch) == [instructions.for_hermes(INSTRUCTIONS)]
     clock[0] += instructions.EMPTY_CACHE_S * 2
-    assert instructions.current(lambda: settings, fetch) == [INSTRUCTIONS]
+    assert instructions.current(lambda: settings, fetch) == [instructions.for_hermes(INSTRUCTIONS)]
 
 
 def test_both_full_parts_fit_hermes_s_budget_for_a_session():

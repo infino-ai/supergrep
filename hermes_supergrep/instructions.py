@@ -20,6 +20,14 @@ skipping whole any section that would pass either, so the text goes in as two
 sections cut at line ends, and what runs past them is left out. A server that
 does not answer leaves the sections empty, and the session starts as it did
 before.
+
+The server writes its instructions for Claude Code: they name Claude Code's
+own Read as the tool for a hit marked truncated. Hermes's own tools have
+other names (read_file, search_files, terminal, execute_code), and a
+reviewer in Hermes that had the instructions still read whole files through
+read_file and execute_code. So the plugin puts one line in front of them
+that names Hermes's tools: in front, because what runs past the sections is
+what gets left out.
 """
 from __future__ import annotations
 
@@ -56,6 +64,15 @@ CACHE_S = 300.0
 EMPTY_CACHE_S = 30.0
 # The MCP revision the request names; the server answers in the one it speaks.
 PROTOCOL_VERSION = "2025-06-18"
+
+# The line in front of the server's instructions in Hermes: Hermes's own file
+# tools by name, and when they are the right ones.
+HERMES_TOOLS = (
+    "In Hermes, Claude Code's Read below is read_file. Find and read code with this server's tools: find "
+    "where you would use search_files or grep, search and sql for the rest, and read for the files they "
+    "name, every path in one call. Open a file with read_file, cat in terminal, or a script in "
+    "execute_code only for a hit marked truncated."
+)
 
 _cache: dict[tuple, tuple[float, str]] = {}
 _cache_lock = threading.Lock()
@@ -146,10 +163,15 @@ def current(load: Callable[[], config.Settings] = config.load,
     with _cache_lock:
         hit = _cache.get(key)
         if hit and now - hit[0] < (CACHE_S if hit[1] else EMPTY_CACHE_S):
-            return parts(hit[1])
+            return parts(for_hermes(hit[1]))
         text = fetch_fn(settings)
         _cache[key] = (now, text)
-    return parts(text)
+    return parts(for_hermes(text))
+
+
+def for_hermes(text: str) -> str:
+    """The server's instructions with `HERMES_TOOLS` in front; none stay none."""
+    return f"{HERMES_TOOLS}\n{text}" if text else ""
 
 
 def section(n: int, current_fn: Callable[[], list[str]] = current) -> Callable[[object], str]:
