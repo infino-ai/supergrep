@@ -1052,22 +1052,28 @@ async function openRecord(hosted: HostedDb, tables: string[], meter: HostedMeter
  * nothing when it is replaced and is not named. One read of a few rows each. */
 async function strangeRecordTables(hosted: HostedDb, tables: string[]): Promise<Array<{ table: string; why: string }>> {
   const strange: Array<{ table: string; why: string }> = [];
-  const sample = async (sql: string): Promise<RowRecord[] | string> => {
+  // A table read only fails as a stranger's when its schema lacks a column
+  // the read names; any other failure is thrown, as the record it may be
+  // still holds marks a reload must carry.
+  const sample = async (table: string, columns: string[]): Promise<RowRecord[] | string> => {
     try {
-      return await hosted.querySql(sql);
+      return await hosted.querySql(`SELECT ${columns.join(", ")} FROM ${table} LIMIT 2`);
     } catch (err) {
-      return `unreadable as one: ${(err as Error).message}`;
+      const fields = (await hosted.schema(table).catch(() => undefined)) as unknown;
+      const names = Array.isArray(fields) ? fields.map((f) => (f as { name?: unknown } | null)?.name) : undefined;
+      if (names && columns.some((c) => !names.includes(c))) return `unreadable as one: ${(err as Error).message}`;
+      throw err;
     }
   };
   let buildVouches = false;
   if (tables.includes(RECORD_BUILD_TABLE)) {
-    const rows = await sample(`SELECT manifest FROM ${RECORD_BUILD_TABLE} LIMIT 2`);
+    const rows = await sample(RECORD_BUILD_TABLE, ["manifest"]);
     if (typeof rows === "string") strange.push({ table: RECORD_BUILD_TABLE, why: rows });
     else if (rows.some((row) => !isRecordManifest(row.manifest))) strange.push({ table: RECORD_BUILD_TABLE, why: `a row is not a manifest of the ${TABLE} table` });
     else buildVouches = rows.length > 0;
   }
   if (tables.includes(RECORD_FILES_TABLE) && !buildVouches) {
-    const rows = await sample(`SELECT path, hash FROM ${RECORD_FILES_TABLE} LIMIT 2`);
+    const rows = await sample(RECORD_FILES_TABLE, ["path", "hash"]);
     if (typeof rows === "string") strange.push({ table: RECORD_FILES_TABLE, why: rows });
     else if (rows.some((row) => typeof row.path !== "string" || row.path === "" || typeof row.hash !== "string" || !RECORD_HASH.test(row.hash))) {
       strange.push({ table: RECORD_FILES_TABLE, why: "a row is not a path and a content hash" });

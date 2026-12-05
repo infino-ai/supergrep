@@ -1310,6 +1310,24 @@ describe("the platform's record of its table", () => {
     }
   });
 
+  it("replaces, with a warning, a table under its names whose columns are not its record's", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const platform = fakePlatform();
+      const theirs = platform.db();
+      await theirs.createTable(RECORD_FILES_TABLE, [{ name: "invoice", type: "large_utf8" }], { fts: [] });
+      await theirs.appendRows(RECORD_FILES_TABLE, [{ invoice: "7" }]);
+      const stats = await build(platform);
+      expect(stats.hostedError).toBeUndefined();
+      const warned = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("does not read as this index's record"));
+      expect(warned).toHaveLength(1);
+      expect(warned[0]).toContain(RECORD_FILES_TABLE);
+      expect(recorded(platform)).toEqual(Object.fromEntries(Object.entries(readFileState(dir)!.files).map(([path, e]) => [path, e.hash])));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("is given to a table loaded before the platform kept one, by its next sync", async () => {
     const platform = fakePlatform();
     await build(platform);
@@ -1532,25 +1550,35 @@ describe("the platform's record of its table", () => {
   });
 
   it("stops a reload before it drops the record when the marks it would carry cannot be read", async () => {
-    const platform = fakePlatform();
-    await build(platform);
-    // Another checkout's sync is under way: it marked a path and may yet delete its rows.
-    const mark = { path: "src/small0.txt", hash: "", writer: `0123456789abcdef@${Date.now()}` };
-    platform.record()!.push(mark);
-    const flaky = new HostedDb(TARGET, {
-      fetch: async (input, init) => {
-        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { query?: string }) : undefined;
-        if (String(input).includes("/query_sql/") && body?.query?.includes(`FROM ${RECORD_FILES_TABLE} WHERE hash = ''`)) return new Response("the platform declined", { status: 500 });
-        return platform.fetch(input, init);
-      },
-    });
-    const before = platform.calls.length;
-    const stats = await build(platform, { hosted: flaky, reloadPlatform: true });
-    expect(stats.hostedError).toMatch(/500/);
-    // Neither the record, its mark, nor the table was touched.
-    expect(platform.calls.slice(before).some((c) => c.op === "drop_table" || c.op === "create_table" || c.op === "delete" || c.op === "append")).toBe(false);
-    expect(platform.record()).toContainEqual(mark);
-    expect(platform.record(RECORD_BUILD_TABLE)).toHaveLength(1);
+    // The marks' own read fails, or every read of either record table does,
+    // the one that checks the tables are this index's included.
+    for (const declines of [`FROM ${RECORD_FILES_TABLE} WHERE hash = ''`, `FROM index_`]) {
+      const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        const platform = fakePlatform();
+        await build(platform);
+        // Another checkout's sync is under way: it marked a path and may yet delete its rows.
+        const mark = { path: "src/small0.txt", hash: "", writer: `0123456789abcdef@${Date.now()}` };
+        platform.record()!.push(mark);
+        const flaky = new HostedDb(TARGET, {
+          fetch: async (input, init) => {
+            const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { query?: string }) : undefined;
+            if (String(input).includes("/query_sql/") && body?.query?.includes(declines)) return new Response("the platform declined", { status: 500 });
+            return platform.fetch(input, init);
+          },
+        });
+        const before = platform.calls.length;
+        const stats = await build(platform, { hosted: flaky, reloadPlatform: true });
+        expect(stats.hostedError).toMatch(/500/);
+        // Neither the record, its mark, nor the table was touched, and no table was called a stranger's.
+        expect(platform.calls.slice(before).some((c) => c.op === "drop_table" || c.op === "create_table" || c.op === "delete" || c.op === "append")).toBe(false);
+        expect(platform.record()).toContainEqual(mark);
+        expect(platform.record(RECORD_BUILD_TABLE)).toHaveLength(1);
+        expect(warn.mock.calls.filter((c) => String(c[0]).includes("does not read as this index's record"))).toEqual([]);
+      } finally {
+        warn.mockRestore();
+      }
+    }
   });
 
   it("gives a table with no record its record and marks before a sync's first write, so another machine re-applies a sync that stopped", async () => {
