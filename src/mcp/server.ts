@@ -3544,7 +3544,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
   // What every shape's surface is built with beyond the shape: whether
   // describe_columns is offered.
   // ask: over a code index the platform has described, with an account.
-  const askOffered = platformTools && !local && !rows && mode.kind !== "unresolved";
+  const askOffered = platformTools && !local && !rows && mode.kind !== "unresolved" && !logIndex;
   const surfaceOptions: SurfaceOptions = { describeColumns: describeColumnsOffered, ask: askOffered };
 
   const server = new McpServer(
