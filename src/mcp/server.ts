@@ -3543,7 +3543,9 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
   );
   // What every shape's surface is built with beyond the shape: whether
   // describe_columns is offered.
-  const surfaceOptions: SurfaceOptions = { describeColumns: describeColumnsOffered, ask: platformTools && !local && !rows };
+  // ask: over a code index the platform has described, with an account.
+  const askOffered = platformTools && !local && !rows && mode.kind !== "unresolved";
+  const surfaceOptions: SurfaceOptions = { describeColumns: describeColumnsOffered, ask: askOffered };
 
   const server = new McpServer(
     { name: "code-context", version: PACKAGE_VERSION },
@@ -3857,7 +3859,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
     // Over the code index with an account only: the loop reads the platform
     // copy. Read-only, so a harness that runs a reply's read-only calls at the
     // same time runs several asks at once (READ_ONLY).
-    if (platformTools && !local && !rows) {
+    if (askOffered) {
       server.registerTool(
         "ask",
         {
