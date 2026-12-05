@@ -53,6 +53,11 @@ const DEFAULT_RETRY_AFTER_SECS = 5;
  * ended it: never made, or abandoned in flight. */
 const PAST_DEADLINE = "no answer before this client's deadline";
 
+/** Extra wall clock a `sub_agent` call gets on top of its own `max_wall_secs`:
+ * the loop may run right up to its budget and the answer still has to travel
+ * back. */
+const ASK_TIMEOUT_MARGIN_SECS = 60;
+
 /** Milliseconds per second, named so the unit conversions read as such. */
 const MS_PER_SEC = 1000;
 
@@ -1098,6 +1103,70 @@ export class HostedDb {
         true,
       ).then((exchange) => this.checkedRows(exchange, "bm25_search").rows),
     );
+  }
+
+  // --- sub_agent ---
+
+  /** `POST /v1/sub_agent/{db}`: the platform's retrieval loop. It answers
+   * with facts - `facts`, the first `k` rows of the query that validated,
+   * each `{table?, row}`; `statement`, that query verbatim; `coverage`, how
+   * many rows the query returned against how many are in `facts` - and the
+   * loop's accounting (`turns`, `retries`, and `model_tokens`, the one number
+   * the platform meters the call on; its costs are otherwise its own); never
+   * anything the model wrote. A loop that found no
+   * query still answers 200 with `terminate` saying how (`escalated` carries
+   * the model's account of the problem in `error`). The per-call timeout is
+   * the request's own `max_wall_secs` plus a margin for the answer to
+   * travel; with no `max_wall_secs` the server's cap applies and the
+   * client's general timeout is all it can go on. A retryable 503 is retried
+   * like any other op; 501 (no agent configured) is terminal. */
+  async subAgent(req: {
+    question: string;
+    /** Text the loop's model reads beside the question and not as part of
+     * it - the repository's own instructions, a convention, a hint. Nothing
+     * in it is required of the result; the platform anchors validation on
+     * the question alone. */
+    context?: string;
+    k?: number;
+    /** Columns a search or find fact carries beside its text and score, in
+     * place of the table's keys - for a code table, the ones that place it. */
+    projection?: string[];
+    max_turns?: number;
+    max_wall_secs?: number;
+    include_transcript?: boolean;
+    /** The one table the question is about. The database holds several and
+     * the loop, shown every table's card, picks - and on a database with two
+     * code indexes it picked the wrong one for every question about the
+     * other (2026-09-12). Named, the loop sees that table's card alone. */
+    table?: string;
+    /** The tables the question is about when it spans a few - the one this
+     * client reads and the siblings joinable with it - and not the whole
+     * database; the loop is shown their cards alone and may join them. Sent
+     * with `table`, the scope is both. */
+    tables?: string[];
+  }): Promise<RowRecord> {
+    // Only the fields given are sent: the request type rejects unknown keys and
+    // defaults the rest itself.
+    const body: RowRecord = { question: req.question };
+    if (req.context !== undefined) body.context = req.context;
+    if (req.k !== undefined) body.k = req.k;
+    if (req.projection !== undefined) body.projection = req.projection;
+    if (req.max_turns !== undefined) body.max_turns = req.max_turns;
+    if (req.max_wall_secs !== undefined) body.max_wall_secs = req.max_wall_secs;
+    if (req.include_transcript !== undefined) body.include_transcript = req.include_transcript;
+    if (req.table !== undefined) body.table = req.table;
+    if (req.tables !== undefined && req.tables.length > 0) body.tables = req.tables;
+    const timeoutMs =
+      req.max_wall_secs !== undefined ? (req.max_wall_secs + ASK_TIMEOUT_MARGIN_SECS) * MS_PER_SEC : this.timeoutMs;
+    const exchange = await this.call({
+      op: "sub_agent",
+      method: "POST",
+      body: jsonify(body),
+      contentType: JSON_CONTENT_TYPE,
+      acceptJson: true,
+      timeoutMs,
+    });
+    return this.parseJson(exchange, "sub_agent") as RowRecord;
   }
 
   // --- plumbing ---
