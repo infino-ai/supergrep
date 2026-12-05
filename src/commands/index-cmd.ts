@@ -314,7 +314,9 @@ export async function indexCmd(path: string | undefined, opts: IndexCmdOptions):
     // Full builds embed in a child process (bulk arenas leave with it);
     // sync keeps the in-process embedder for its small warm batches.
     const buildEmb = wantsLocalEmbed ? createIndexingEmbedder() : undefined;
-    const run = await indexRepoStaged({ ...baseOpts, embedder: buildEmb });
+    // --full reloads the platform table too; a build that a sync asked for
+    // applies only the tree's diff to it, from the platform's record.
+    const run = await indexRepoStaged({ ...baseOpts, embedder: buildEmb, reloadPlatform: opts.full === true });
     if (!opts.json) {
       progressDone();
       const t = run.text;
@@ -337,7 +339,13 @@ export async function indexCmd(path: string | undefined, opts: IndexCmdOptions):
       console.log(yellow(`! embedding for the platform table failed (${final.embedError}) - it will be keyword-only; re-run to retry`));
     }
     if (hosted) {
-      if (final.hosted) {
+      if (final.hosted?.fromRecord) {
+        const { files, chunks } = final.hosted.fromRecord;
+        console.log(
+          green("✓") +
+            ` platform table synced from its record - ${fmtCount(files)} files applied, ${fmtCount(chunks)} chunks appended to ${platformLabel(hosted)} in ${fmtMs(final.hosted.loadWallMs)}${hostedCost(final)}`,
+        );
+      } else if (final.hosted) {
         console.log(
           green("✓") +
             ` platform table loaded - ${fmtCount(final.chunks)} chunks into ${platformLabel(hosted)} in ${fmtMs(final.hosted.loadWallMs)}${hostedCost(final)}`,

@@ -11,15 +11,17 @@
 // one diff to both tables at once. The local side is a real engine catalog in
 // a temp dir; a fake answers every `/v1/<op>/<db>` route on the platform side.
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as arrow from "apache-arrow";
 import { connect, type Connection } from "@infino-ai/infino";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { APPEND_BATCH, TABLE } from "../src/core/config.js";
 import { HostedDb } from "../src/core/hosted.js";
 import {
+  RECORD_BUILD_TABLE,
+  RECORD_FILES_TABLE,
   SYNC_REASON_PLATFORM_LOADING,
   indexRepo,
   indexRepoStaged,
@@ -122,6 +124,26 @@ interface Call {
 type Row = Record<string, unknown>;
 
 const STORAGE = "https://storage.example.test";
+
+const RECORD_TABLES = [RECORD_FILES_TABLE, RECORD_BUILD_TABLE];
+
+/** The table a call is about: the `table` query parameter, the body's
+ * `table_name`, or the table a statement reads. */
+function tableOf(call: Call): string | undefined {
+  const named = new URL(call.url).searchParams.get("table");
+  if (named) return named;
+  const json = call.json as { table_name?: string; query?: string } | undefined;
+  return json?.table_name ?? json?.query?.match(/FROM (\w+)/)?.[1];
+}
+
+/** Whether a call reads or writes the platform's record of the chunks table. */
+const isRecordCall = (call: Call): boolean => RECORD_TABLES.includes(tableOf(call) ?? "");
+
+/** The ops of the calls about the chunks table (and the listings), in order. */
+const chunkOps = (calls: Call[]): string[] => calls.filter((c) => !isRecordCall(c)).map((c) => c.op);
+
+/** The append calls into the chunks table. */
+const chunkAppends = (calls: Call[]): Call[] => calls.filter((c) => c.op === "append" && tableOf(c) === TABLE);
 /** A platform database with one table registry and a row mirror of the chunks
  * table (path and lang only - enough to answer the sync's recount), driven by
  * op. Every write response carries a write-tokens header. `failOn` makes one
@@ -136,6 +158,23 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
   let registered = databaseExists;
   const live = new Set(tables);
   let rows: Row[] = [];
+  /** The record tables' rows, by table. */
+  const record = new Map<string, Row[]>();
+  /** The record tables' columns, by table, as created: a read, write or
+   * delete naming another answers 400, as the platform's schema check does. */
+  const recordColumns = new Map<string, string[]>();
+  const missingColumn = (table: string, named: string[]): Response | undefined => {
+    const columns = recordColumns.get(table);
+    const missing = columns && named.find((n) => !columns.includes(n));
+    return !columns || missing === undefined
+      ? undefined
+      : new Response(JSON.stringify({ error: `Schema error: No field named ${missing}. Valid fields are ${columns.map((c) => `${table}.${c}`).join(", ")}.` }), { status: 400 });
+  };
+  /** The record columns a statement or predicate names, outside its quoted values. */
+  const namedColumns = (text: string): string[] => {
+    const bare = text.replace(/'(?:[^']|'')*'/g, "''");
+    return ["path", "hash", "writer", "manifest"].filter((c) => new RegExp(`\\b${c}\\b`).test(bare));
+  };
   let uploaded = "";
   const loads: Row[] = [];
 
@@ -171,15 +210,31 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
     switch (op) {
       case "list_tables":
         return respond([...live]);
-      case "drop_table":
-        live.delete((call.json as { table_name: string }).table_name);
-        rows = [];
+      case "drop_table": {
+        const name = (call.json as { table_name: string }).table_name;
+        live.delete(name);
+        if (RECORD_TABLES.includes(name)) record.delete(name);
+        else rows = [];
         return respond({}, true);
-      case "create_table":
-        live.add((call.json as { table_name: string }).table_name);
-        rows = [];
+      }
+      case "create_table": {
+        const name = (call.json as { table_name: string }).table_name;
+        live.add(name);
+        if (RECORD_TABLES.includes(name)) {
+          record.set(name, []);
+          recordColumns.set(name, createBody(call).schema.map((c) => String(c.name)));
+        } else rows = [];
         return respond({}, true);
+      }
       case "append": {
+        const into = tableOf(call)!;
+        if (RECORD_TABLES.includes(into)) {
+          const data = (call.json as { data: Row[] }).data;
+          const refused = missingColumn(into, [...new Set(data.flatMap((r) => Object.keys(r)))]);
+          if (refused) return refused;
+          record.get(into)!.push(...data);
+          return respond({}, true);
+        }
         const appended: Row[] = call.ipc
           ? call.ipc.toArray().map((r) => ({ path: String(r.path), lang: String(r.lang), start_line: Number(r.start_line) }))
           : (call.json as { data: Row[] }).data;
@@ -189,6 +244,21 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
       case "delete": {
         const predicate = new URL(url).searchParams.get("predicate") ?? "";
         const gone = new Set([...predicate.matchAll(/'((?:[^']|'')*)'/g)].map((m) => m[1].replace(/''/g, "'")));
+        const from = tableOf(call)!;
+        if (RECORD_TABLES.includes(from)) {
+          const refused = missingColumn(from, namedColumns(predicate));
+          if (refused) return refused;
+          // `(path IN (...)) AND hash <> ''`, or `... AND hash = ''`, which
+          // `AND writer IN (...)` narrows to the marks of those writers.
+          const unapplied = predicate.match(/AND hash = ''(?: AND writer IN \((.*)\))?$/);
+          const writers = unapplied?.[1] ? new Set([...unapplied[1].matchAll(/'((?:[^']|'')*)'/g)].map((m) => m[1].replace(/''/g, "'"))) : undefined;
+          const kept = record
+            .get(from)!
+            .filter((r) => !(gone.has(String(r.path)) && (unapplied ? r.hash === "" && (!writers || writers.has(String(r.writer ?? ""))) : r.hash !== "")));
+          const n = record.get(from)!.length - kept.length;
+          record.set(from, kept);
+          return respond({ matched: n, n_tombstoned: n, n_not_found: 0 }, true);
+        }
         const before = rows.length;
         rows = rows.filter((r) => !gone.has(String(r.path)));
         const n = before - rows.length;
@@ -223,14 +293,27 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
         }
         return respond({ job: `hydrate/${load.table}`, state: "pending" }, true);
       }
-      case "schema":
+      case "schema": {
+        const name = (call.json as { table_name?: string } | undefined)?.table_name ?? "";
+        if (recordColumns.has(name)) return respond(recordColumns.get(name)!.map((c) => ({ name: c, type: "large_utf8" })));
         return respond([...TEXT_COLUMNS, { name: "emb", type: "embedding", source: ["content"] }]);
+      }
       case "table_card":
         return new Response("no card yet", { status: 404 });
       case "vector_search":
         return respond([]);
       case "query_sql": {
         const sql = (call.json as { query: string }).query;
+        const from = tableOf(call)!;
+        if (RECORD_TABLES.includes(from)) {
+          const refused = missingColumn(from, namedColumns(sql));
+          if (refused) return refused;
+          const held = record.get(from) ?? [];
+          if (sql.includes("COUNT(*)")) return respond([{ n: held.length }]);
+          const page = sql.match(/LIMIT (\d+) OFFSET (\d+)/);
+          const sorted = [...held].sort((a, b) => `${a.path}\0${a.hash}`.localeCompare(`${b.path}\0${b.hash}`));
+          return respond(page ? sorted.slice(Number(page[2]), Number(page[2]) + Number(page[1])) : sorted);
+        }
         // COUNT(DISTINCT path || ':' || start_line) counts chunks, COUNT(*) rows.
         const byChunk = sql.includes("COUNT(DISTINCT path ||");
         const counted = byChunk ? [...new Map(rows.map((r) => [`${r.path}:${r.start_line}`, r])).values()] : rows;
@@ -251,6 +334,22 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
     calls,
     ops: () => calls.map((c) => c.op),
     rows: () => rows,
+    /** The record tables' rows: `index_files` by default. */
+    record: (table: string = RECORD_FILES_TABLE) => record.get(table),
+    /** Drop the record, as a table loaded before the platform kept one has none. */
+    forgetRecord: () => {
+      for (const name of RECORD_TABLES) {
+        live.delete(name);
+        record.delete(name);
+        recordColumns.delete(name);
+      }
+    },
+    /** Turn the files table into the one an earlier version wrote: a path and
+     * a hash a row, with no writer column. */
+    olderRecord: () => {
+      recordColumns.set(RECORD_FILES_TABLE, ["path", "hash"]);
+      for (const row of record.get(RECORD_FILES_TABLE)!) delete row.writer;
+    },
     /** The loads submitted, in order. */
     loads,
     /** The bytes of the last upload. */
@@ -323,13 +422,24 @@ describe("a build with a platform database (client vectors)", () => {
     expect(localRowCount(db)).toBe(stats.chunks);
     expect(localPaths(db)).toEqual(Array.from({ length: BIG_FILES }, (_, f) => `docs/big${f}.txt`));
 
-    // The platform lifecycle: the existing table goes, one create, one append per wave.
+    // The platform lifecycle: the record's files table emptied first, so a
+    // load that stops leaves its record unfinished; the existing table goes,
+    // one create, one append per wave; then the record of what it holds.
     const waves = Math.ceil(stats.chunks / APPEND_BATCH);
-    expect(platform.ops()).toEqual(["list_tables", "drop_table", "create_table", ...Array<string>(waves).fill("append")]);
+    expect(chunkOps(platform.calls)).toEqual(["list_tables", "drop_table", "create_table", ...Array<string>(waves).fill("append")]);
+    expect(platform.calls.filter(isRecordCall).map((c) => `${c.op} ${tableOf(c)}`)).toEqual([
+      `create_table ${RECORD_FILES_TABLE}`,
+      `append ${RECORD_FILES_TABLE}`,
+      `create_table ${RECORD_BUILD_TABLE}`,
+      `append ${RECORD_BUILD_TABLE}`,
+    ]);
+    const firstChunkCall = platform.calls.findIndex((c) => tableOf(c) === TABLE);
+    expect(platform.calls.findIndex(isRecordCall)).toBeLessThan(firstChunkCall);
+    expect(platform.calls.findIndex((c) => c.op === "append" && isRecordCall(c))).toBeGreaterThan(platform.calls.findLastIndex((c) => tableOf(c) === TABLE));
     for (const call of platform.calls) expect(call.headers.authorization).toBe(`Bearer ${KEY}`);
-    expect(platform.calls[1].json).toEqual({ table_name: TABLE, purge: true });
+    expect(platform.calls[firstChunkCall].json).toEqual({ table_name: TABLE, purge: true });
 
-    const created = createBody(platform.calls[2]);
+    const created = createBody(platform.calls[firstChunkCall + 1]);
     expect(created.table_name).toBe(TABLE);
     expect(created.schema).toEqual([...TEXT_COLUMNS, { name: "embedding", type: "vector", dim: DIM }]);
     expect(created.indexes).toEqual({
@@ -340,7 +450,7 @@ describe("a build with a platform database (client vectors)", () => {
     // Every wave is an Arrow IPC stream with the table's schema; the first is
     // a full batch and the rows add up to the chunk count - the same rows the
     // local table got.
-    const appends = platform.calls.filter((c) => c.op === "append");
+    const appends = chunkAppends(platform.calls);
     expect(appends).toHaveLength(waves);
     for (const a of appends) {
       expect(a.headers["content-type"]).toBe("application/vnd.apache.arrow.stream");
@@ -360,10 +470,11 @@ describe("a build with a platform database (client vectors)", () => {
     expect(vector).toHaveLength(DIM);
     expect(vector.some((x) => x !== 0)).toBe(true);
 
-    // The platform-side cost: one meter per write, appends counted.
+    // The platform-side cost: one meter per write, appends counted - the
+    // chunks' waves and the record's two (its files, its build row).
     expect(stats.hosted).toBeDefined();
-    expect(stats.hosted!.appendCalls).toBe(waves);
-    expect(stats.hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * (2 + waves));
+    expect(stats.hosted!.appendCalls).toBe(waves + 2);
+    expect(stats.hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * (2 + waves + 4));
     expect(stats.hosted!.loadWallMs).toBeGreaterThanOrEqual(0);
 
     // Two manifests: the local one describes the local index (engine default
@@ -393,7 +504,7 @@ describe("a build with a platform database (client vectors)", () => {
     writeSmallFixture(root);
     const platform = fakePlatform([]);
     await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
-    expect(platform.ops()).toEqual(["list_tables", "create_table", "append"]);
+    expect(chunkOps(platform.calls)).toEqual(["list_tables", "create_table", "append"]);
   });
 
   it("a first build into a database the account does not have yet registers it, then builds", async () => {
@@ -401,7 +512,7 @@ describe("a build with a platform database (client vectors)", () => {
     const platform = fakePlatform([], undefined, "succeeded", false);
     const stats = await indexRepo({ root, db, hosted: platform.db(), registerDatabase: true, indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
     expect(stats.hostedError).toBeUndefined();
-    expect(platform.ops()).toEqual(["list_tables", "databases", "list_tables", "create_table", "append"]);
+    expect(chunkOps(platform.calls)).toEqual(["list_tables", "databases", "list_tables", "create_table", "append"]);
   });
 
   it("a build into a database --db named that the platform does not have fails its load and registers nothing", async () => {
@@ -416,7 +527,7 @@ describe("a build with a platform database (client vectors)", () => {
     writeSmallFixture(root);
     const platform = fakePlatform();
     await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local", analyzer: "standard" });
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.indexes).toEqual({
       fts: [{ column: "content", analyzer: "standard" }],
       vector: [{ column: "embedding", metric: "cosine" }],
@@ -434,11 +545,13 @@ describe("a build with a platform database (client vectors)", () => {
     const stats = await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
     expect(stats.chunks).toBe(0);
     expect(stats.vectors).toBe("none"); // local; only the platform's copy embeds
-    expect(stats.hosted!.appendCalls).toBe(0);
+    expect(chunkAppends(platform.calls)).toHaveLength(0);
+    // The record still lists the binary file, so a later build knows it was seen.
+    expect(platform.record()).toEqual([{ path: "blob.txt", hash: readFileState(dir)!.files["blob.txt"].hash, writer: "" }]);
     expect(localRowCount(db)).toBe(0);
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema[created.schema.length - 1]).toEqual({ name: "embedding", type: "vector", dim: DIM });
-    expect(platform.ops()).toEqual(["list_tables", "create_table"]);
+    expect(chunkOps(platform.calls)).toEqual(["list_tables", "create_table"]);
   });
 
   it("reports keyword-live before the platform load, with a provisional platform manifest until the load lands", async () => {
@@ -459,7 +572,7 @@ describe("a build with a platform database (client vectors)", () => {
     expect(platform.calls).toHaveLength(0); // the sync made no platform call either
     const final = await run.completion;
     expect(final.vectors).toBe("none"); // local; the platform manifest below is the one that goes "ready"
-    expect(final.hosted!.appendCalls).toBe(1);
+    expect(final.hosted!.appendCalls).toBe(1 + 2); // the chunks' one wave, the record's two
     expect(readPlatformManifest(dir)!.vectors).toBe("ready");
   });
 
@@ -475,7 +588,7 @@ describe("a build with a platform database (client vectors)", () => {
     // A rebuild with no analyzer recreates the table with the one it had.
     const second = fakePlatform([TABLE]);
     await indexRepo({ root, db, hosted: second.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
-    const created = createBody(second.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(second.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.indexes).toMatchObject({ fts: [{ column: "content", analyzer: "standard" }] });
     expect(readPlatformManifest(dir)!.analyzer).toBe("standard");
     // Only an explicit, differing request changes it.
@@ -504,7 +617,7 @@ describe("a build with a platform database (the platform embeds)", () => {
     expect(stats.vectors).toBe("none");
     expect(stats.embedMs).toBeGreaterThanOrEqual(0);
 
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema).toEqual([...TEXT_COLUMNS, { name: "embedding", type: "embedding", source: ["content"] }]);
     // The platform indexes an embedding column by itself; a vector entry for
     // it would be a 400.
@@ -512,7 +625,7 @@ describe("a build with a platform database (the platform embeds)", () => {
 
     // A build's chunks go in one load job from this machine's disk, appended to
     // the table just created (which keeps its columns and indexes); no append.
-    expect(platform.calls.filter((c) => c.op === "append")).toHaveLength(0);
+    expect(chunkAppends(platform.calls)).toHaveLength(0);
     const ops = platform.ops();
     expect(ops.indexOf("create_table")).toBeLessThan(ops.indexOf("storage"));
     expect(platform.loads).toHaveLength(1);
@@ -523,7 +636,7 @@ describe("a build with a platform database (the platform embeds)", () => {
       expect(Object.keys(row).sort()).toEqual([...TEXT_FIELDS].sort());
       expect(row).not.toHaveProperty("embedding");
     }
-    expect(stats.hosted!.appendCalls).toBe(0);
+    expect(stats.hosted!.appendCalls).toBe(2); // the record's
 
     // The local manifest never records an embedder any more - only the
     // platform's, since only the platform's copy ever gets vectors.
@@ -537,7 +650,7 @@ describe("a build with a platform database (the platform embeds)", () => {
     writeSmallFixture(root);
     const small = fakePlatform();
     const stats = await indexRepo({ root, db, hosted: small.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "platform" });
-    expect(small.ops()).toContain("append");
+    expect(chunkOps(small.calls)).toContain("append");
     expect(small.loads).toHaveLength(0);
 
     process.env.CX_LOAD_JOB_MIN_CHUNKS = String(stats.chunks);
@@ -550,7 +663,7 @@ describe("a build with a platform database (the platform embeds)", () => {
     } finally {
       rmSync(root2, { recursive: true, force: true });
     }
-    expect(big.ops()).not.toContain("append");
+    expect(chunkOps(big.calls)).not.toContain("append");
     expect(big.loads).toHaveLength(1);
     expect(big.rows()).toHaveLength(stats.chunks);
   });
@@ -559,7 +672,7 @@ describe("a build with a platform database (the platform embeds)", () => {
     writeSmallFixture(root);
     const platform = fakePlatform();
     await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder });
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema.at(-1)).toEqual({ name: "embedding", type: "embedding", source: ["content"] });
   });
 });
@@ -570,7 +683,7 @@ describe("a build with a platform database (keyword only)", () => {
     const platform = fakePlatform();
     const stats = await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "local" });
     expect(stats.vectors).toBe("none");
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema).toEqual(TEXT_COLUMNS);
     expect(created.indexes).toEqual({ fts: [{ column: "content", analyzer: "ascii_lower" }] });
     const append = platform.calls.find((c) => c.op === "append")!;
@@ -598,7 +711,7 @@ describe("failures during a build", () => {
     expect(stats.embedError).toBe("model download failed");
     expect(stats.hostedError).toBeUndefined();
     expect(localRowCount(db)).toBe(3);
-    const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
+    const created = createBody(platform.calls.find((c) => c.op === "create_table" && tableOf(c) === TABLE)!);
     expect(created.schema).toEqual(TEXT_COLUMNS);
     expect(indexDirFiles(dir).filter((f) => f.startsWith("spill."))).toEqual([]);
   });
@@ -660,18 +773,17 @@ describe("a sync with a platform database", () => {
     expect(outcome.filesChanged).toBe(1);
     expect(outcome.filesDeleted).toBe(1);
 
-    const ops = platform.calls.slice(beforeCalls).map((c) => c.op);
-    expect(ops).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
+    expect(chunkOps(platform.calls.slice(beforeCalls))).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
     // The stale rows of the changed, added and deleted paths go in one
     // predicate (a re-run of an interrupted sync stays idempotent).
-    const del = platform.calls.slice(beforeCalls).find((c) => c.op === "delete")!;
+    const del = platform.calls.slice(beforeCalls).find((c) => c.op === "delete" && tableOf(c) === TABLE)!;
     const url = new URL(del.url);
     expect(url.searchParams.get("table")).toBe(TABLE);
     expect(url.searchParams.get("predicate")).toBe("path IN ('src/added.txt','src/small0.txt','src/small2.txt')");
     // Two rows were live for those paths locally (added.txt had none).
     expect(outcome.chunksRemoved).toBe(2);
     // The fresh chunks ride one IPC wave, embedded once, at the table's width.
-    const append = platform.calls.slice(beforeCalls).find((c) => c.op === "append")!;
+    const append = chunkAppends(platform.calls.slice(beforeCalls))[0];
     expect(append.headers["content-type"]).toBe("application/vnd.apache.arrow.stream");
     expect(append.ipc!.numRows).toBe(outcome.chunksAdded);
     expect(outcome.chunksAdded).toBe(2);
@@ -687,8 +799,11 @@ describe("a sync with a platform database", () => {
     expect(outcome.chunks).toBe(stats.chunks - 2 + 2);
     expect(outcome.files).toBe(3);
     expect(outcome.vectors).toBe("none"); // local; only the platform's copy embeds
-    expect(outcome.hosted).toMatchObject({ appendCalls: 1 });
-    expect(outcome.hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * 2);
+    // The chunks' delete and append, and the record's four writes: the
+    // paths marked as applying, their old rows gone, the new ones added, the
+    // marks gone.
+    expect(outcome.hosted).toMatchObject({ appendCalls: 1 + 2 });
+    expect(outcome.hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * (2 + 4));
     expect(readManifest(dir)!.chunks).toBe(outcome.chunks);
     const remote = readPlatformManifest(dir)!;
     expect(remote.chunks).toBe(outcome.chunks);
@@ -696,13 +811,17 @@ describe("a sync with a platform database", () => {
     expect(remote.origin).toBe("hosted");
   });
 
-  it("no-ops on an unchanged tree with one readiness round trip and no write", async () => {
+  it("no-ops on an unchanged tree with the listing, one read of each half of the record, and no write", async () => {
     const platform = fakePlatform();
     await build(platform);
     const beforeCalls = platform.calls.length;
     const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
     expect(outcome.action).toBe("noop");
-    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables"]);
+    // Nothing written, so no platform cost is reported.
+    expect((outcome as SyncResult).hosted).toBeUndefined();
+    const calls = platform.calls.slice(beforeCalls);
+    expect(calls.map((c) => c.op)).toEqual(["list_tables", "query_sql", "query_sql"]);
+    expect(calls.slice(1).map(tableOf).sort()).toEqual([RECORD_BUILD_TABLE, RECORD_FILES_TABLE].sort());
   });
 
   it("asks for a build when this machine has no record of the platform table", async () => {
@@ -755,7 +874,7 @@ describe("a sync with a platform database", () => {
     // ever needs a client-side embed: not for the local table (never has
     // vectors), and not for the platform's (its own model fills the column).
     expect(phases).not.toContain("embed");
-    const append = platform.calls.slice(beforeCalls).find((c) => c.op === "append")!;
+    const append = chunkAppends(platform.calls.slice(beforeCalls))[0];
     expect(append.headers["content-type"]).toBe("application/json");
     const { data } = append.json as { data: Row[] };
     expect(data).toHaveLength(1);
@@ -809,7 +928,7 @@ describe("a sync with a platform database", () => {
     const retry = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })) as SyncResult;
     expect(retry.action).toBe("synced");
     expect(retry.filesChanged).toBe(1);
-    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
+    expect(chunkOps(platform.calls.slice(beforeCalls))).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
     expect(localRowCount(db)).toBe(3);
     expect(localPaths(db)).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
     expect(readFileState(dir)!.files["src/small0.txt"]).not.toEqual(UNAPPLIED);
@@ -852,7 +971,9 @@ describe("a sync with a platform database", () => {
     await expect(syncRepo({ root, db: broken, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/engine down/);
     // The platform apply ran to the end (no rejection left dangling) and the
     // path is marked for the next sync, which re-applies it to both.
-    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables", "delete", "append"]);
+    expect(chunkOps(platform.calls.slice(beforeCalls))).toEqual(["list_tables", "delete", "append"]);
+    // The platform's record still marks the path as being applied.
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toContain("");
     expect(readFileState(dir)!.files["src/small0.txt"]).toEqual(UNAPPLIED);
     const retry = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })) as SyncResult;
     expect(retry.action).toBe("synced");
@@ -866,7 +987,10 @@ describe("a sync with a platform database", () => {
     writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
     const failing = fakePlatform([TABLE], "query_sql");
     await expect(syncRepo({ root, db, hosted: failing.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/query_sql: server returned 500/);
-    expect(failing.ops()).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
+    // A table with no record is given one, and the path's mark, before the
+    // chunks' delete.
+    expect(failing.ops()).toEqual(["list_tables", "create_table", "append", "create_table", "append", "append", "delete", "append", "query_sql", "query_sql"]);
+    expect(chunkOps(failing.calls)).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
     expect(readFileState(dir)!.files["src/small0.txt"]).toEqual(UNAPPLIED);
     const retry = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })) as SyncResult;
     expect(retry.action).toBe("synced");
@@ -909,7 +1033,7 @@ describe("a sync with a platform database", () => {
     const before = platform.calls.length;
     const outcome = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "platform" })) as SyncResult;
     expect(outcome.action).toBe("synced");
-    const ops = platform.calls.slice(before).map((c) => c.op);
+    const ops = chunkOps(platform.calls.slice(before));
     expect(ops).not.toContain("append");
     expect(ops.indexOf("delete")).toBeLessThan(ops.indexOf("storage"));
     expect(platform.loads.at(-1)).toMatchObject({ table: TABLE, if_exists: "append" });
@@ -919,8 +1043,851 @@ describe("a sync with a platform database", () => {
     const loadsBefore = platform.loads.length;
     const mark = platform.calls.length;
     await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "platform" });
-    expect(platform.calls.slice(mark).map((c) => c.op)).toContain("append");
+    expect(chunkOps(platform.calls.slice(mark))).toContain("append");
     expect(platform.loads).toHaveLength(loadsBefore);
+  });
+});
+
+describe("the platform's record of its table", () => {
+  /** A build of the small fixture into `platform`, the platform embedding. */
+  const build = async (platform: ReturnType<typeof fakePlatform>, extra: Partial<IndexOptions> = {}) => {
+    writeSmallFixture(root);
+    return indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform", ...extra });
+  };
+
+  /** The same tree indexed on another machine: an index directory of its own,
+   * empty, outside the tree. */
+  const elsewhere = async <T>(run: (other: { dir: string; db: Connection }) => Promise<T>): Promise<T> => {
+    const otherDir = mkdtempSync(join(tmpdir(), "cx-other-machine-"));
+    try {
+      return await run({ dir: otherDir, db: connect(otherDir) });
+    } finally {
+      rmSync(otherDir, { recursive: true, force: true });
+    }
+  };
+
+  const recorded = (platform: ReturnType<typeof fakePlatform>): Record<string, string> =>
+    Object.fromEntries(platform.record()!.map((r) => [String(r.path), String(r.hash)]));
+
+  it("is written after a build's load: every file by path and hash, and the build's manifest", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    const state = readFileState(dir)!;
+    expect(recorded(platform)).toEqual(Object.fromEntries(Object.entries(state.files).map(([path, e]) => [path, e.hash])));
+    const created = platform.calls.filter((c) => c.op === "create_table" && isRecordCall(c)).map(createBody);
+    expect(created.map((c) => c.table_name)).toEqual([RECORD_FILES_TABLE, RECORD_BUILD_TABLE]);
+    expect(created[0].indexes).toEqual({ fts: [] });
+    const [row] = platform.record(RECORD_BUILD_TABLE)!;
+    const manifest = JSON.parse(String(row.manifest)) as Manifest;
+    expect(manifest).toMatchObject({ origin: "hosted", table: TABLE, vectors: "ready", analyzer: "ascii_lower", embedder: { provider: "platform" } });
+  });
+
+  it("lets a machine with no index of its own apply only the tree's diff to the table, not reload it", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
+    unlinkSync(join(root, "src", "small2.txt"));
+    const before = platform.calls.length;
+
+    const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(stats.hostedError).toBeUndefined();
+    const calls = platform.calls.slice(before);
+    // The chunks table is neither dropped nor created: the changed and the
+    // deleted paths' rows go, the changed file's chunk is appended.
+    expect(chunkOps(calls)).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
+    const del = calls.find((c) => c.op === "delete" && tableOf(c) === TABLE)!;
+    expect(new URL(del.url).searchParams.get("predicate")).toBe("path IN ('src/small0.txt','src/small2.txt')");
+    expect((chunkAppends(calls)[0].json as { data: Row[] }).data.map((r) => r.path)).toEqual(["src/small0.txt"]);
+    expect(stats.hosted!.fromRecord).toEqual({ files: 2, chunks: 1 });
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt"]);
+    // The paths were marked as applying before the table saw the diff, and
+    // the record now holds the new tree, with no marks left.
+    const firstRecordWrite = calls.findIndex((c) => isRecordCall(c) && c.op === "append");
+    expect(firstRecordWrite).toBeLessThan(calls.indexOf(del));
+    const writer = expect.stringMatching(/^[0-9a-f]{16}@\d+$/);
+    expect((calls[firstRecordWrite].json as { data: Row[] }).data).toEqual([
+      { path: "src/small0.txt", hash: "", writer },
+      { path: "src/small2.txt", hash: "", writer },
+    ]);
+    const tree = await elsewhere(async (other) => {
+      // The record and a build's own file state agree.
+      await indexRepo({ root, db: other.db, indexDirPath: other.dir });
+      return readFileState(other.dir)!;
+    });
+    expect(recorded(platform)).toEqual(Object.fromEntries(Object.entries(tree.files).map(([path, e]) => [path, e.hash])));
+  });
+
+  it("leaves the table alone when the tree matches the record, and the next sync is a no-op", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    await elsewhere(async (other) => {
+      const before = platform.calls.length;
+      const stats = await indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" });
+      expect(stats.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+      // Reads only: the listing, the record, the recount.
+      expect(platform.calls.slice(before).every((c) => c.op === "list_tables" || c.op === "query_sql")).toBe(true);
+      const remote = readPlatformManifest(other.dir)!;
+      expect(remote).toMatchObject({ vectors: "ready", embedder: { provider: "platform" }, chunks: 3, files: 3 });
+      const again = await syncRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" });
+      expect(again.action).toBe("noop");
+    });
+  });
+
+  it("is not used by --full (reloadPlatform), nor for a table that does not fit the build", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    const reload = async (extra: Partial<IndexOptions>) =>
+      elsewhere(async (other) => {
+        const before = platform.calls.length;
+        const stats = await indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform", ...extra });
+        expect(stats.hosted!.fromRecord).toBeUndefined();
+        return chunkOps(platform.calls.slice(before));
+      });
+    expect(await reload({ reloadPlatform: true })).toContain("drop_table");
+    // Another analyzer than the table's, or keyword-only for a table the platform embeds.
+    expect(await reload({ analyzer: "standard" })).toContain("drop_table");
+    expect(await reload({ embedProvider: "local" })).toContain("drop_table");
+    // Each reload rewrote the record, the last one describing a keyword-only table.
+    const [row] = platform.record(RECORD_BUILD_TABLE)!;
+    expect((JSON.parse(String(row.manifest)) as Manifest).vectors).toBe("none");
+  });
+
+  it("is reloaded, not trusted, when its build row is null, not an object, or not JSON", async () => {
+    for (const stored of ["null", "42", "{not json"]) {
+      const platform = fakePlatform();
+      await build(platform);
+      platform.record(RECORD_BUILD_TABLE)![0].manifest = stored;
+
+      // This machine's sync cannot vouch for the table, and writes nothing.
+      const before = platform.calls.length;
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/no build this version reads/);
+      expect(platform.calls.slice(before).some((c) => c.op !== "list_tables" && c.op !== "query_sql")).toBe(false);
+
+      // A build elsewhere reloads the table and writes a record it reads.
+      const reloaded = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      expect(reloaded.hostedError).toBeUndefined();
+      expect(reloaded.hosted!.fromRecord).toBeUndefined();
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+      expect((JSON.parse(String(platform.record(RECORD_BUILD_TABLE)![0].manifest)) as Manifest).origin).toBe("hosted");
+    }
+  });
+
+  it("is reloaded, not trusted, when its build row names an analyzer no version writes", async () => {
+    for (const analyzer of [{}, "whitespace", null]) {
+      const platform = fakePlatform();
+      await build(platform);
+      const [row] = platform.record(RECORD_BUILD_TABLE)!;
+      row.manifest = JSON.stringify({ ...(JSON.parse(String(row.manifest)) as Manifest), analyzer });
+
+      const before = platform.calls.length;
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/no build this version reads/);
+      expect(platform.calls.slice(before).some((c) => c.op !== "list_tables" && c.op !== "query_sql")).toBe(false);
+
+      // A build elsewhere reloads the table rather than copying the analyzer,
+      // and that machine's next sync, and this one's, find nothing to do.
+      await elsewhere(async (other) => {
+        const reloaded = await indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" });
+        expect(reloaded.hostedError).toBeUndefined();
+        expect(reloaded.hosted!.fromRecord).toBeUndefined();
+        expect((await syncRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" })).action).toBe("noop");
+      });
+      expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+    }
+  });
+
+  it("is replaced by an ordinary build, without a warning, when an earlier version wrote its files table with no writer column", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const platform = fakePlatform();
+      await build(platform);
+      platform.olderRecord();
+
+      // A sync cannot read the record's marks, nor add its own: it asks for a build and writes nothing.
+      const before = platform.calls.length;
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/written by an earlier version/);
+      expect(platform.calls.slice(before).every((c) => ["list_tables", "query_sql", "schema"].includes(c.op))).toBe(true);
+
+      // An ordinary build reloads the table and writes the record this version reads.
+      const reloaded = await build(platform);
+      expect(reloaded.hostedError).toBeUndefined();
+      expect(reloaded.hosted!.fromRecord).toBeUndefined();
+      const files = platform.calls.filter((c) => c.op === "create_table" && tableOf(c) === RECORD_FILES_TABLE).map(createBody).at(-1)!;
+      expect(files.schema.map((c) => c.name)).toEqual(["path", "hash", "writer"]);
+      expect(platform.record()!.every((r) => r.writer === "")).toBe(true);
+      expect(warn.mock.calls.filter((c) => String(c[0]).includes("does not read as this index's record"))).toEqual([]);
+      expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+      const elsewhereStats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      expect(elsewhereStats.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("is replaced by an ordinary build when an earlier version's files table with no writer column holds no files", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    platform.olderRecord();
+    // An earlier version's record of a tree that had no files.
+    platform.record()!.splice(0);
+
+    const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+    expect(outcome.action).toBe("rebuild-required");
+    expect((outcome as { reason: string }).reason).toMatch(/written by an earlier version/);
+
+    // A build elsewhere, of a tree with files in it, reloads rather than appending to that table.
+    const reloaded = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(reloaded.hostedError).toBeUndefined();
+    expect(reloaded.hosted!.fromRecord).toBeUndefined();
+    const files = platform.calls.filter((c) => c.op === "create_table" && tableOf(c) === RECORD_FILES_TABLE).map(createBody).at(-1)!;
+    expect(files.schema.map((c) => c.name)).toEqual(["path", "hash", "writer"]);
+    expect(recorded(platform)).toEqual(Object.fromEntries(Object.entries(readFileState(dir)!.files).map(([path, e]) => [path, e.hash])));
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+    expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+  });
+
+  it("fails, and is not taken for an earlier version's, when a record with a writer column cannot be read", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    // The record's page read fails for another reason than its schema.
+    const flaky = new HostedDb(TARGET, {
+      fetch: async (input, init) => {
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { query?: string }) : undefined;
+        if (String(input).includes("/query_sql/") && body?.query?.includes(`FROM ${RECORD_FILES_TABLE} ORDER BY`)) return new Response("the platform declined", { status: 500 });
+        return platform.fetch(input, init);
+      },
+    });
+    const before = platform.calls.length;
+    await expect(syncRepo({ root, db, hosted: flaky, indexDirPath: dir, embedProvider: "platform" })).rejects.toThrow(/500/);
+    const rebuilt = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: flaky, indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(rebuilt.hostedError).toMatch(/500/);
+    // Neither replaced the record nor touched the table.
+    expect(platform.calls.slice(before).some((c) => c.op === "drop_table" || c.op === "create_table" || c.op === "delete")).toBe(false);
+  });
+
+  it("replaces a table under its names that is not its record, with a warning naming it, and its own record without one", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const warned = (): string[] => warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("does not read as this index's record"));
+    try {
+      // Both names already hold someone else's rows: a build replaces them, and says which.
+      const platform = fakePlatform();
+      const theirs = platform.db();
+      await theirs.createTable(RECORD_BUILD_TABLE, [{ name: "manifest", type: "large_utf8" }], { fts: [] });
+      await theirs.appendRows(RECORD_BUILD_TABLE, [{ manifest: '{"release":"2026.11"}' }]);
+      await theirs.createTable(RECORD_FILES_TABLE, [{ name: "path", type: "large_utf8" }, { name: "hash", type: "large_utf8" }], { fts: [] });
+      await theirs.appendRows(RECORD_FILES_TABLE, [{ path: "invoices/7", hash: "paid" }]);
+      const stats = await build(platform);
+      expect(stats.hostedError).toBeUndefined();
+      expect(warned()).toHaveLength(2);
+      expect(warned()[0]).toContain(RECORD_BUILD_TABLE);
+      expect(warned()[1]).toContain(RECORD_FILES_TABLE);
+      expect(recorded(platform)).toEqual(Object.fromEntries(Object.entries(readFileState(dir)!.files).map(([path, e]) => [path, e.hash])));
+
+      // A reload over its own record, whole or left unfinished, warns of nothing.
+      warn.mockClear();
+      await build(platform, { reloadPlatform: true });
+      await platform.db().dropTable(RECORD_BUILD_TABLE);
+      await build(platform, { reloadPlatform: true });
+      expect(warned()).toEqual([]);
+
+      // A sync that gives a table its record replaces a stranger's build table the same way.
+      platform.forgetRecord();
+      await theirs.createTable(RECORD_BUILD_TABLE, [{ name: "manifest", type: "large_utf8" }], { fts: [] });
+      await theirs.appendRows(RECORD_BUILD_TABLE, [{ manifest: "not ours" }]);
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(outcome.action).toBe("noop");
+      expect(warned()).toHaveLength(1);
+      expect(warned()[0]).toContain(RECORD_BUILD_TABLE);
+      expect((JSON.parse(String(platform.record(RECORD_BUILD_TABLE)![0].manifest)) as Manifest).origin).toBe("hosted");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("replaces, with a warning, a table under its names whose columns are not its record's", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const platform = fakePlatform();
+      const theirs = platform.db();
+      await theirs.createTable(RECORD_FILES_TABLE, [{ name: "invoice", type: "large_utf8" }], { fts: [] });
+      await theirs.appendRows(RECORD_FILES_TABLE, [{ invoice: "7" }]);
+      const stats = await build(platform);
+      expect(stats.hostedError).toBeUndefined();
+      const warned = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("does not read as this index's record"));
+      expect(warned).toHaveLength(1);
+      expect(warned[0]).toContain(RECORD_FILES_TABLE);
+      expect(recorded(platform)).toEqual(Object.fromEntries(Object.entries(readFileState(dir)!.files).map(([path, e]) => [path, e.hash])));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("is given to a table loaded before the platform kept one, by its next sync", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    platform.forgetRecord();
+    const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+    expect(outcome.action).toBe("noop");
+    expect(Object.keys(recorded(platform)).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+    expect(platform.record(RECORD_BUILD_TABLE)).toHaveLength(1);
+    // Its writes are the sync's cost: two creates, the files' append, the
+    // build row's append.
+    expect((outcome as SyncResult).hosted).toMatchObject({ appendCalls: 2 });
+    expect((outcome as SyncResult).hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * 4);
+    expect((outcome as SyncResult).hosted!.loadWallMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("asks for a build, and records nothing, when a reload elsewhere stopped before its record", async () => {
+    // With and without a record before the reload: either way the table is
+    // left empty, and only the unfinished record says so.
+    for (const legacy of [false, true]) {
+      const platform = fakePlatform();
+      await build(platform);
+      if (legacy) platform.forgetRecord();
+      const failing = new HostedDb(TARGET, {
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+          return platform.fetch(input, init);
+        },
+      });
+      const failed = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: failing, indexDirPath: other.dir, embedProvider: "platform", reloadPlatform: true }));
+      expect(failed.hostedError).toMatch(/500/);
+      expect(platform.rows()).toEqual([]);
+      expect(platform.record(RECORD_BUILD_TABLE)).toBeUndefined();
+
+      // This machine's state matches its tree: it must not vouch for the table.
+      const before = platform.calls.length;
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/record of the chunks table is unfinished/);
+      expect(platform.calls.slice(before).map((c) => c.op)).toEqual(["list_tables"]);
+
+      // The build it asks for reloads the table, and the record with it.
+      const rebuilt = await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      expect(rebuilt.hosted!.fromRecord).toBeUndefined();
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+      expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+      const fresh = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      expect(fresh.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+      expect(platform.rows()).toHaveLength(3);
+    }
+  });
+
+  it("keeps a path a sync did not finish marked, so a build elsewhere re-applies it", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
+    // An engine that fails after the platform apply has started.
+    const broken = {
+      listTables: () => db.listTables(),
+      openTable: () => {
+        throw new Error("engine down");
+      },
+      querySql: (sql: string) => db.querySql(sql),
+    } as unknown as Connection;
+    await expect(syncRepo({ root, db: broken, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).rejects.toThrow(/engine down/);
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toContain("");
+
+    // Back to the original bytes: against the old hash it would read as
+    // unchanged; the mark makes the build elsewhere apply it again.
+    writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "smallmarker0"));
+    const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(stats.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
+    expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(1);
+    // The mark is this checkout's, which the build elsewhere cannot tell from
+    // a sync still under way: it stays until this checkout's next sync.
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toContain("");
+    expect(((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })) as SyncResult).filesChanged).toBe(1);
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).not.toContain("");
+    expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+  });
+
+  it("lets an unchanged sync re-apply a path another machine's sync left marked", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    const original = textFile(0, SMALL_LINES, "smallmarker0");
+    // Another machine, with an index of its own, changes the file and its
+    // sync stops after the platform dropped the path's rows.
+    await elsewhere(async (other) => {
+      await indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" });
+      writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
+      const failing = new HostedDb(TARGET, {
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+          return platform.fetch(input, init);
+        },
+      });
+      await expect(syncRepo({ root, db: other.db, hosted: failing, indexDirPath: other.dir, embedProvider: "platform" })).rejects.toThrow(/500/);
+    });
+    expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(0);
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toContain("");
+
+    // This machine's tree and state match each other: only the record says
+    // the path is unapplied.
+    writeFileSync(join(root, "src", "small0.txt"), original);
+    const outcome = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })) as SyncResult;
+    expect(outcome.action).toBe("synced");
+    expect(outcome.filesChanged).toBe(1);
+    expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(1);
+    // The other checkout's mark is young, and may be a sync still under way:
+    // it stays beside the applied hash, and the path is re-applied until it
+    // is cleared.
+    const applied = readFileState(dir)!.files["src/small0.txt"].hash;
+    const small0 = () =>
+      platform
+        .record()!
+        .filter((r) => r.path === "src/small0.txt")
+        .map((r) => r.hash)
+        .sort();
+    expect(small0()).toEqual(["", applied]);
+    expect(localPaths(db)).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+    expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("synced");
+    expect(small0()).toEqual(["", applied]);
+    // Past STALE_MARK_MS it is a sync that stopped: the next sync here clears it.
+    for (const row of platform.record()!) if (row.hash === "") row.writer = `${String(row.writer).split("@")[0]}@${Date.now() - 25 * 60 * 60 * 1000}`;
+    expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("synced");
+    expect(small0()).toEqual([applied]);
+    expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+  });
+
+  it("keeps another checkout's mark while its sync is under way, so that sync stopping after this one finished is re-applied", async () => {
+    const platform = fakePlatform();
+    writeFileSync(join(root, "x.txt"), "original\n");
+    await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+    const otherRoot = mkdtempSync(join(tmpdir(), "cx-other-tree-"));
+    try {
+      writeFileSync(join(otherRoot, "x.txt"), "original\n");
+      await elsewhere(async (other) => {
+        const otherOpts = { root: otherRoot, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" as const };
+        await indexRepo(otherOpts);
+        writeFileSync(join(root, "x.txt"), "this checkout\n");
+        writeFileSync(join(otherRoot, "x.txt"), "the other checkout\n");
+        // This checkout's sync marks x.txt and is held before it deletes the
+        // path's rows; its append then fails.
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => (release = resolve));
+        let reached!: () => void;
+        const atDelete = new Promise<void>((resolve) => (reached = resolve));
+        const paused = new HostedDb(TARGET, {
+          fetch: async (input, init) => {
+            const url = new URL(String(input));
+            if (url.pathname.includes("/delete") && url.searchParams.get("table") === TABLE) {
+              reached();
+              await held;
+            }
+            if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+            return platform.fetch(input, init);
+          },
+        });
+        const stopped = syncRepo({ root, db, hosted: paused, indexDirPath: dir, embedProvider: "platform" }).then(
+          () => undefined,
+          (err: Error) => err,
+        );
+        await atDelete;
+        // The other checkout's sync runs whole meanwhile, and leaves this
+        // checkout's mark in place.
+        expect((await syncRepo(otherOpts)).action).toBe("synced");
+        expect(platform.rows().map((r) => r.path)).toEqual(["x.txt"]);
+        expect(platform.record()!.filter((r) => r.path === "x.txt").map((r) => r.hash)).toContain("");
+        release();
+        expect(String(await stopped)).toMatch(/500/);
+        expect(platform.rows()).toEqual([]);
+      });
+      // A build of the other checkout's tree on a machine of its own sees the
+      // mark and re-applies x.txt.
+      const fresh = await elsewhere((third) => indexRepo({ root: otherRoot, db: third.db, hosted: platform.db(), indexDirPath: third.dir, embedProvider: "platform" }));
+      expect(fresh.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
+      expect(platform.rows().map((r) => r.path)).toEqual(["x.txt"]);
+    } finally {
+      rmSync(otherRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("carries through a reload only the marks another checkout may still be applying", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    const DAY_AND_MORE = 25 * 60 * 60 * 1000;
+    // Another checkout's young mark, one it left long ago, and one this
+    // checkout left in a run that ended.
+    platform.record()!.push(
+      { path: "src/small0.txt", hash: "", writer: `0123456789abcdef@${Date.now()}` },
+      { path: "src/small1.txt", hash: "", writer: `0123456789abcdef@${Date.now() - DAY_AND_MORE}` },
+    );
+    writeFileSync(join(root, "src", "small2.txt"), textFile(2, SMALL_LINES, "changedmarker"));
+    const failing = new HostedDb(TARGET, {
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+        return platform.fetch(input, init);
+      },
+    });
+    await expect(syncRepo({ root, db, hosted: failing, indexDirPath: dir, embedProvider: "platform" })).rejects.toThrow(/500/);
+    const marked = () => [
+      ...new Set(
+        platform
+          .record()!
+          .filter((r) => r.hash === "")
+          .map((r) => String(r.path)),
+      ),
+    ].sort();
+    expect(marked()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+
+    await build(platform, { reloadPlatform: true });
+    // The reload loaded every path, and keeps the young one's mark alone: its
+    // sync may yet delete the rows the reload loaded.
+    expect(marked()).toEqual(["src/small0.txt"]);
+    const fresh = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(fresh.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+  });
+
+  it("stops a reload before it drops the record when the marks it would carry cannot be read", async () => {
+    // The marks' own read fails, or every read of either record table does,
+    // the one that checks the tables are this index's included.
+    for (const declines of [`FROM ${RECORD_FILES_TABLE} WHERE hash = ''`, `FROM index_`]) {
+      const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        const platform = fakePlatform();
+        await build(platform);
+        // Another checkout's sync is under way: it marked a path and may yet delete its rows.
+        const mark = { path: "src/small0.txt", hash: "", writer: `0123456789abcdef@${Date.now()}` };
+        platform.record()!.push(mark);
+        const flaky = new HostedDb(TARGET, {
+          fetch: async (input, init) => {
+            const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { query?: string }) : undefined;
+            if (String(input).includes("/query_sql/") && body?.query?.includes(declines)) return new Response("the platform declined", { status: 500 });
+            return platform.fetch(input, init);
+          },
+        });
+        const before = platform.calls.length;
+        const stats = await build(platform, { hosted: flaky, reloadPlatform: true });
+        expect(stats.hostedError).toMatch(/500/);
+        // Neither the record, its mark, nor the table was touched, and no table was called a stranger's.
+        expect(platform.calls.slice(before).some((c) => c.op === "drop_table" || c.op === "create_table" || c.op === "delete" || c.op === "append")).toBe(false);
+        expect(platform.record()).toContainEqual(mark);
+        expect(platform.record(RECORD_BUILD_TABLE)).toHaveLength(1);
+        expect(warn.mock.calls.filter((c) => String(c[0]).includes("does not read as this index's record"))).toEqual([]);
+      } finally {
+        warn.mockRestore();
+      }
+    }
+  });
+
+  it("gives a table with no record its record and marks before a sync's first write, so another machine re-applies a sync that stopped", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    const original = textFile(0, SMALL_LINES, "smallmarker0");
+    await elsewhere(async (other) => {
+      await indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" });
+      // The table was loaded before the platform kept a record of it.
+      platform.forgetRecord();
+      writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
+      const failing = new HostedDb(TARGET, {
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+          return platform.fetch(input, init);
+        },
+      });
+      await expect(syncRepo({ root, db: other.db, hosted: failing, indexDirPath: other.dir, embedProvider: "platform" })).rejects.toThrow(/500/);
+    });
+    expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(0);
+    // The record was there before the delete, and marks the path.
+    expect(platform.record(RECORD_BUILD_TABLE)).toHaveLength(1);
+    expect(platform.record()!.filter((r) => r.path === "src/small0.txt").map((r) => r.hash)).toContain("");
+
+    // This machine, unchanged, re-applies the path instead of recording it
+    // as applied over a table that lacks it.
+    writeFileSync(join(root, "src", "small0.txt"), original);
+    const outcome = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })) as SyncResult;
+    expect(outcome.action).toBe("synced");
+    expect(outcome.filesChanged).toBe(1);
+    expect(platform.rows().filter((r) => r.path === "src/small0.txt")).toHaveLength(1);
+    // The other machine's mark stays beside the applied hash (it may be a
+    // sync still under way), so a build elsewhere re-applies the path, and
+    // leaves the table whole.
+    expect(
+      platform
+        .record()!
+        .filter((r) => r.path === "src/small0.txt")
+        .map((r) => r.hash)
+        .sort(),
+    ).toEqual(["", readFileState(dir)!.files["src/small0.txt"].hash]);
+    const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(stats.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+  });
+
+  it("times a sync's platform writes through its record's, the marker and the last row", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    // Each write to the record takes RECORD_WRITE_MS, so the record alone
+    // takes longer than everything else the fake does.
+    const RECORD_WRITE_MS = 50;
+    let recordWrites = 0;
+    const slowRecord = new HostedDb(TARGET, {
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const op = url.pathname.split("/v1/")[1]?.split("/")[0];
+        const table = url.searchParams.get("table") ?? (typeof init?.body === "string" ? (JSON.parse(init.body) as { table_name?: string }).table_name : undefined);
+        if (["append", "delete", "create_table", "drop_table"].includes(op ?? "") && RECORD_TABLES.includes(table ?? "")) {
+          recordWrites++;
+          await new Promise((resolve) => setTimeout(resolve, RECORD_WRITE_MS));
+        }
+        return platform.fetch(input, init);
+      },
+    });
+    const sync = async (marker: string) => {
+      writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, marker));
+      recordWrites = 0;
+      const outcome = (await syncRepo({ root, db, hosted: slowRecord, indexDirPath: dir, embedProvider: "platform" })) as SyncResult;
+      expect(outcome.action).toBe("synced");
+      expect(recordWrites).toBeGreaterThan(1);
+      expect(outcome.hosted!.loadWallMs).toBeGreaterThanOrEqual(recordWrites * RECORD_WRITE_MS - recordWrites);
+    };
+    // The marker before the apply, the applied rows after it.
+    await sync("changedmarker");
+    // A table with no record yet: the record and its marker written before
+    // the apply, the applied rows after it.
+    platform.forgetRecord();
+    await sync("changedagain");
+  });
+
+  it("follows a duplicate's own changes, so a copy that comes back is applied from the record", async () => {
+    const platform = fakePlatform();
+    const opts = () => ({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" as const });
+    writeFileSync(join(root, "a.txt"), "identical content\n");
+    writeFileSync(join(root, "z.txt"), "identical content\n");
+    await indexRepo(opts());
+    expect(Object.keys(recorded(platform)).sort()).toEqual(["a.txt", "z.txt"]);
+
+    // The copy that carries no chunks goes: no chunk moves, its record row does.
+    unlinkSync(join(root, "z.txt"));
+    const dropped = (await syncRepo(opts())) as SyncResult;
+    expect(dropped.action).toBe("noop");
+    // The record's delete is billed, with no append, and no mark to clear.
+    expect(dropped.hosted).toMatchObject({ appendCalls: 0 });
+    expect(dropped.hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL);
+    expect(Object.keys(recorded(platform))).toEqual(["a.txt"]);
+    expect(platform.rows().map((r) => r.path)).toEqual(["a.txt"]);
+
+    unlinkSync(join(root, "a.txt"));
+    expect((await syncRepo(opts())).action).toBe("synced");
+    expect(recorded(platform)).toEqual({});
+    expect(platform.rows()).toEqual([]);
+
+    // Against a record still naming z.txt, the copy would read as applied.
+    writeFileSync(join(root, "z.txt"), "identical content\n");
+    const stats = await elsewhere((other) => indexRepo({ ...opts(), db: other.db, indexDirPath: other.dir }));
+    expect(stats.hosted!.fromRecord).toEqual({ files: 1, chunks: 1 });
+    expect(platform.rows().map((r) => r.path)).toEqual(["z.txt"]);
+  });
+
+  it("diffs a sync against the record another checkout's finished build left, not this machine's state", async () => {
+    const platform = fakePlatform();
+    const opts = () => ({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" as const });
+    writeFileSync(join(root, "a.txt"), "content X\n");
+    writeFileSync(join(root, "z.txt"), "content Y\n");
+    await indexRepo(opts());
+
+    // Another checkout, a.txt holding z.txt's content: its build moves that
+    // content to a.txt and drops z.txt's rows. Nothing is left marked.
+    writeFileSync(join(root, "a.txt"), "content Y\n");
+    const other = await elsewhere((o) => indexRepo({ ...opts(), db: o.db, indexDirPath: o.dir }));
+    expect(other.hosted!.fromRecord).toEqual({ files: 2, chunks: 1 });
+    expect(platform.rows().map((r) => r.path)).toEqual(["a.txt"]);
+    expect(platform.record()!.some((r) => r.hash === "")).toBe(false);
+
+    // This checkout changes only a.txt; its own state still has z.txt
+    // carrying Y, the record has a.txt carrying it.
+    writeFileSync(join(root, "a.txt"), "content Z\n");
+    const outcome = (await syncRepo(opts())) as SyncResult;
+    expect(outcome.action).toBe("synced");
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
+    expect(localPaths(db)).toEqual(["a.txt", "z.txt"]);
+    const state = readFileState(dir)!;
+    expect(recorded(platform)).toEqual({ "a.txt": state.files["a.txt"].hash, "z.txt": state.files["z.txt"].hash });
+
+    // Record and state agree again: the next sync and a build elsewhere find nothing to do.
+    expect((await syncRepo(opts())).action).toBe("noop");
+    const fresh = await elsewhere((o) => indexRepo({ ...opts(), db: o.db, indexDirPath: o.dir }));
+    expect(fresh.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
+  });
+
+  it("promotes a copy that carries its content in neither table when a sync re-applies the drifted ones", async () => {
+    const platform = fakePlatform();
+    const opts = () => ({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" as const });
+    for (const name of ["a.txt", "b.txt", "z.txt"]) writeFileSync(join(root, name), "content X\n");
+    await indexRepo(opts());
+
+    // Another checkout moves a.txt to Y: X is carried by b.txt there, by
+    // a.txt here, and by z.txt in neither.
+    writeFileSync(join(root, "a.txt"), "content Y\n");
+    await elsewhere((o) => indexRepo({ ...opts(), db: o.db, indexDirPath: o.dir }));
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "b.txt"]);
+
+    // This checkout moves both carriers of X away: z.txt is the copy left.
+    writeFileSync(join(root, "a.txt"), "content Z\n");
+    writeFileSync(join(root, "b.txt"), "content Z\n");
+    const outcome = (await syncRepo(opts())) as SyncResult;
+    expect(outcome.action).toBe("synced");
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
+    expect(localPaths(db)).toEqual(["a.txt", "z.txt"]);
+    const state = readFileState(dir)!;
+    expect(recorded(platform)).toEqual({ "a.txt": state.files["a.txt"].hash, "b.txt": state.files["b.txt"].hash, "z.txt": state.files["z.txt"].hash });
+
+    expect((await syncRepo(opts())).action).toBe("noop");
+    const fresh = await elsewhere((o) => indexRepo({ ...opts(), db: o.db, indexDirPath: o.dir }));
+    expect(fresh.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "z.txt"]);
+  });
+
+  describe("asks for a build, and writes nothing, when a build elsewhere recreated the table with other settings", () => {
+    /** The fake embedder's vectors, twice as wide, under another model. */
+    const widerEmbedder: Embedder = {
+      embed: async (texts) => texts.map((t) => [...vectorFor(t), ...vectorFor(t)]),
+      embedToFloat32: async (texts) => {
+        const vectors = new Float32Array(texts.length * 2 * DIM);
+        texts.forEach((t, i) => vectors.set([...vectorFor(t), ...vectorFor(t)], i * 2 * DIM));
+        return { vectors, dim: 2 * DIM };
+      },
+      dim: async () => 2 * DIM,
+      provider: "fake",
+      model: "fake-32d",
+    };
+
+    /** Build x.txt=X here, x.txt=Y elsewhere with `other`, then sync this
+     * checkout with x.txt back at X: unchanged here, drifted on the record. */
+    const syncAfterBuildElsewhere = async (here: Partial<IndexOptions>, other: Partial<IndexOptions>) => {
+      const platform = fakePlatform();
+      writeFileSync(join(root, "x.txt"), "content X\n");
+      expect((await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, ...here })).hostedError).toBeUndefined();
+      writeFileSync(join(root, "x.txt"), "content Y\n");
+      expect((await elsewhere((o) => indexRepo({ root, db: o.db, hosted: platform.db(), indexDirPath: o.dir, ...other }))).hostedError).toBeUndefined();
+      writeFileSync(join(root, "x.txt"), "content X\n");
+      const before = platform.calls.length;
+      const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, ...here });
+      return { outcome, platform, calls: platform.calls.slice(before) };
+    };
+    const reads = ["list_tables", "query_sql"];
+
+    it("vectors of another model and width", async () => {
+      const { outcome, platform, calls } = await syncAfterBuildElsewhere(
+        { embedProvider: "local", embedder: fakeEmbedder },
+        { embedProvider: "local", embedder: widerEmbedder },
+      );
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/rebuilt elsewhere .*fake-32d \(32d\).*fake-16d \(16d\)/);
+      // The other checkout's x.txt stays; no delete, no append of 16-wide vectors.
+      expect(calls.every((c) => reads.includes(c.op))).toBe(true);
+      expect(platform.rows().map((r) => r.path)).toEqual(["x.txt"]);
+      expect(chunkAppends(platform.calls).at(-1)!.ipc!.schema.fields.find((f) => f.name === "embedding")!.type.listSize).toBe(2 * DIM);
+    });
+
+    it("another analyzer", async () => {
+      const { outcome, calls } = await syncAfterBuildElsewhere({ embedProvider: "platform" }, { embedProvider: "platform", analyzer: "standard" });
+      expect(outcome.action).toBe("rebuild-required");
+      expect((outcome as { reason: string }).reason).toMatch(/analyzer: recorded standard, here ascii_lower/);
+      expect(calls.every((c) => reads.includes(c.op))).toBe(true);
+    });
+
+    it("but not when it kept the same ones: the sync re-applies the drift", async () => {
+      const { outcome, platform } = await syncAfterBuildElsewhere(
+        { embedProvider: "local", embedder: fakeEmbedder },
+        { embedProvider: "local", embedder: fakeEmbedder },
+      );
+      expect(outcome.action).toBe("synced");
+      expect(platform.rows().map((r) => r.path)).toEqual(["x.txt"]);
+      expect(chunkAppends(platform.calls).at(-1)!.ipc!.schema.fields.find((f) => f.name === "embedding")!.type.listSize).toBe(DIM);
+    });
+  });
+
+  describe("after a sync that stopped while moving the carrier of a duplicated content", () => {
+    // a.txt carries X, b.txt and z.txt are copies; c.txt carries W, y.txt is
+    // its copy. The sync moves a.txt to Y and promotes b.txt, and stops after
+    // the platform dropped X's chunks: a.txt and b.txt are marked, and the
+    // record's rows for them still name X.
+    const failedSync = async (platform: ReturnType<typeof fakePlatform>) => {
+      for (const name of ["a.txt", "b.txt", "z.txt"]) writeFileSync(join(root, name), "content X\n");
+      for (const name of ["c.txt", "y.txt"]) writeFileSync(join(root, name), "content W\n");
+      await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+      writeFileSync(join(root, "a.txt"), "content Y\n");
+      const failing = new HostedDb(TARGET, {
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          if (url.pathname.includes("/append") && url.searchParams.get("table") === TABLE) return new Response("the platform declined", { status: 500 });
+          return platform.fetch(input, init);
+        },
+      });
+      await expect(syncRepo({ root, db, hosted: failing, indexDirPath: dir, embedProvider: "platform" })).rejects.toThrow(/500/);
+      expect(platform.rows().map((r) => r.path)).toEqual(["c.txt"]);
+      expect(
+        platform
+          .record()!
+          .filter((r) => r.hash === "")
+          .map((r) => r.path)
+          .sort(),
+      ).toEqual(["a.txt", "b.txt"]);
+      // The promoted copy goes too: z.txt, which no table ever gave X's
+      // chunks, is the copy left.
+      unlinkSync(join(root, "b.txt"));
+    };
+
+    it("a build elsewhere gives the copy left the content", async () => {
+      const platform = fakePlatform();
+      await failedSync(platform);
+      const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      // a.txt and z.txt applied, b.txt deleted; W's copy is left alone.
+      expect(stats.hosted!.fromRecord).toEqual({ files: 3, chunks: 2 });
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "c.txt", "z.txt"]);
+      // The stopped sync's marks are this checkout's, and stay until its next
+      // sync, which re-applies their paths and clears them.
+      expect(
+        platform
+          .record()!
+          .filter((r) => r.hash === "")
+          .map((r) => r.path)
+          .sort(),
+      ).toEqual(["a.txt", "b.txt"]);
+      expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("synced");
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "c.txt", "z.txt"]);
+      expect(platform.record()!.some((r) => r.hash === "")).toBe(false);
+      const again = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      expect(again.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    });
+
+    it("the next sync here gives the copy left the content, in both tables", async () => {
+      const platform = fakePlatform();
+      await failedSync(platform);
+      const outcome = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })) as SyncResult;
+      expect(outcome.action).toBe("synced");
+      expect(platform.rows().map((r) => r.path).sort()).toEqual(["a.txt", "c.txt", "z.txt"]);
+      expect(localPaths(db)).toEqual(["a.txt", "c.txt", "z.txt"]);
+      expect(platform.record()!.some((r) => r.hash === "")).toBe(false);
+      expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+      const fresh = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+      expect(fresh.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    });
+  });
+
+  it("records a duplicate a build elsewhere finds, without touching the chunks table", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    copyFileSync(join(root, "src", "small0.txt"), join(root, "src", "zz-copy.txt"));
+    const before = platform.calls.length;
+    const stats = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(stats.hosted!.fromRecord).toEqual({ files: 0, chunks: 0 });
+    expect(platform.calls.slice(before).filter((c) => !isRecordCall(c) && c.op !== "list_tables" && c.op !== "query_sql")).toEqual([]);
+    expect(Object.keys(recorded(platform)).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt", "src/zz-copy.txt"]);
   });
 });
 
