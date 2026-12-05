@@ -839,7 +839,10 @@ async function readRecord(hosted: HostedDb, tables: string[]): Promise<{ manifes
   const hashes = new Map<string, Set<string>>();
   const marks = new Map<string, string[]>();
   let read = 0;
-  for (let offset = 0; offset < total; offset += RECORD_PAGE_ROWS) {
+  // The first page is read even when the record holds no files, so an empty
+  // files table an earlier version wrote is told apart too: a build from it
+  // would append rows its schema refuses.
+  for (let offset = 0; offset === 0 || offset < total; offset += RECORD_PAGE_ROWS) {
     const rows = await readRecordPage(hosted, offset);
     if (!rows) return undefined;
     foldRecordRows(state, hashes, marks, rows);

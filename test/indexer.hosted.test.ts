@@ -1230,6 +1230,28 @@ describe("the platform's record of its table", () => {
     }
   });
 
+  it("is replaced by an ordinary build when an earlier version's files table with no writer column holds no files", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    platform.olderRecord();
+    // An earlier version's record of a tree that had no files.
+    platform.record()!.splice(0);
+
+    const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" });
+    expect(outcome.action).toBe("rebuild-required");
+    expect((outcome as { reason: string }).reason).toMatch(/written by an earlier version/);
+
+    // A build elsewhere, of a tree with files in it, reloads rather than appending to that table.
+    const reloaded = await elsewhere((other) => indexRepo({ root, db: other.db, hosted: platform.db(), indexDirPath: other.dir, embedProvider: "platform" }));
+    expect(reloaded.hostedError).toBeUndefined();
+    expect(reloaded.hosted!.fromRecord).toBeUndefined();
+    const files = platform.calls.filter((c) => c.op === "create_table" && tableOf(c) === RECORD_FILES_TABLE).map(createBody).at(-1)!;
+    expect(files.schema.map((c) => c.name)).toEqual(["path", "hash", "writer"]);
+    expect(recorded(platform)).toEqual(Object.fromEntries(Object.entries(readFileState(dir)!.files).map(([path, e]) => [path, e.hash])));
+    expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+    expect((await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "platform" })).action).toBe("noop");
+  });
+
   it("fails, and is not taken for an earlier version's, when a record with a writer column cannot be read", async () => {
     const platform = fakePlatform();
     await build(platform);
