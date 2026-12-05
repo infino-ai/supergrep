@@ -1531,6 +1531,28 @@ describe("the platform's record of its table", () => {
     expect(platform.rows().map((r) => r.path).sort()).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
   });
 
+  it("stops a reload before it drops the record when the marks it would carry cannot be read", async () => {
+    const platform = fakePlatform();
+    await build(platform);
+    // Another checkout's sync is under way: it marked a path and may yet delete its rows.
+    const mark = { path: "src/small0.txt", hash: "", writer: `0123456789abcdef@${Date.now()}` };
+    platform.record()!.push(mark);
+    const flaky = new HostedDb(TARGET, {
+      fetch: async (input, init) => {
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { query?: string }) : undefined;
+        if (String(input).includes("/query_sql/") && body?.query?.includes(`FROM ${RECORD_FILES_TABLE} WHERE hash = ''`)) return new Response("the platform declined", { status: 500 });
+        return platform.fetch(input, init);
+      },
+    });
+    const before = platform.calls.length;
+    const stats = await build(platform, { hosted: flaky, reloadPlatform: true });
+    expect(stats.hostedError).toMatch(/500/);
+    // Neither the record, its mark, nor the table was touched.
+    expect(platform.calls.slice(before).some((c) => c.op === "drop_table" || c.op === "create_table" || c.op === "delete" || c.op === "append")).toBe(false);
+    expect(platform.record()).toContainEqual(mark);
+    expect(platform.record(RECORD_BUILD_TABLE)).toHaveLength(1);
+  });
+
   it("gives a table with no record its record and marks before a sync's first write, so another machine re-applies a sync that stopped", async () => {
     const platform = fakePlatform();
     await build(platform);

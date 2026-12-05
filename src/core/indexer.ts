@@ -909,10 +909,17 @@ async function readRecordPage(hosted: HostedDb, offset: number): Promise<RowReco
   try {
     return await hosted.querySql(`SELECT path, hash, writer FROM ${RECORD_FILES_TABLE} ORDER BY path, hash, writer LIMIT ${RECORD_PAGE_ROWS} OFFSET ${offset}`);
   } catch (err) {
-    const fields = (await hosted.schema(RECORD_FILES_TABLE).catch(() => undefined)) as unknown;
-    if (Array.isArray(fields) && !fields.some((f) => (f as { name?: unknown } | null)?.name === "writer")) return undefined;
+    if (await filesTableHasNoWriter(hosted)) return undefined;
     throw err;
   }
+}
+
+/** Whether the record's files table is one an earlier version wrote, with no
+ * `writer` column: asked after a read of it fails, to tell that schema apart
+ * from a failure that leaves the record's marks unknown. */
+async function filesTableHasNoWriter(hosted: HostedDb): Promise<boolean> {
+  const fields = (await hosted.schema(RECORD_FILES_TABLE).catch(() => undefined)) as unknown;
+  return Array.isArray(fields) && !fields.some((f) => (f as { name?: unknown } | null)?.name === "writer");
 }
 
 /** Record rows into `state`. A path can have two rows while a sync rewrites
@@ -1007,11 +1014,18 @@ async function openRecord(hosted: HostedDb, tables: string[], meter: HostedMeter
   }
   let inFlight: Array<{ path: string; hash: string; writer: string }> = [];
   if (writer && tables.includes(RECORD_FILES_TABLE) && !strange.some((s) => s.table === RECORD_FILES_TABLE)) {
-    // A files table this read cannot take (one with no writer column) has no
-    // mark this version could tell is in flight, and carries none.
-    const rows = (await hosted.querySql(`SELECT path, hash, writer FROM ${RECORD_FILES_TABLE} WHERE hash = ''`).catch(() => [] as RowRecord[])).filter(
-      (row) => String(row.hash ?? "") === UNAPPLIED_ENTRY.hash,
-    );
+    // A files table with no writer column (an earlier version's) has no mark
+    // this version could tell is in flight, and carries none. Any other
+    // failure is thrown before anything is dropped: the marks it could not
+    // read may be another checkout's sync still under way.
+    let read: RowRecord[];
+    try {
+      read = await hosted.querySql(`SELECT path, hash, writer FROM ${RECORD_FILES_TABLE} WHERE hash = ''`);
+    } catch (err) {
+      if (!(await filesTableHasNoWriter(hosted))) throw err;
+      read = [];
+    }
+    const rows = read.filter((row) => String(row.hash ?? "") === UNAPPLIED_ENTRY.hash);
     const marks = new Map<string, string[]>();
     for (const row of rows) marks.set(String(row.path), [...(marks.get(String(row.path)) ?? []), String(row.writer ?? "")]);
     const cleared = new Set(clearableMarks(marks, writer));
