@@ -21,13 +21,11 @@ sections cut at line ends, and what runs past them is left out. A server that
 does not answer leaves the sections empty, and the session starts as it did
 before.
 
-The server writes its instructions for Claude Code: they name Claude Code's
-own Read as the tool for a hit marked truncated. Hermes's own tools have
-other names (read_file, search_files, terminal, execute_code), and a
-reviewer in Hermes that had the instructions still read whole files through
-read_file and execute_code. So the plugin puts one line in front of them
-that names Hermes's tools: in front, because what runs past the sections is
-what gets left out.
+The server writes its instructions for Claude Code, so where they name one of
+Claude Code's tools (Read, Grep, Glob, Bash) or its names for the server's
+tools (mcp__code-context__search), the plugin puts Hermes's names in their
+place: read_file, search_files, terminal, mcp__<server>__search. Nothing else
+in them changes, so what they say to use first is what the server says.
 """
 from __future__ import annotations
 
@@ -65,14 +63,20 @@ EMPTY_CACHE_S = 30.0
 # The MCP revision the request names; the server answers in the one it speaks.
 PROTOCOL_VERSION = "2025-06-18"
 
-# The line in front of the server's instructions in Hermes: Hermes's own file
-# tools by name, and when they are the right ones.
-HERMES_TOOLS = (
-    "In Hermes, Claude Code's Read below is read_file. Find and read code with this server's tools: find "
-    "where you would use search_files or grep, search and sql for the rest, and read for the files they "
-    "name, every path in one call. Open a file with read_file, cat in terminal, or a script in "
-    "execute_code only for a hit marked truncated."
+# Claude Code's tool names as the server's instructions write them, and
+# Hermes's in their place. Whole phrases, so a sentence that begins with the
+# verb "Read" is left as it is.
+HERMES_NAMES = (
+    ("Claude's own Read", "read_file"),
+    ("Claude Code's Read", "read_file"),
+    ("the shell, Grep or Read", "terminal, search_files or read_file"),
+    ("Grep, Glob, Bash or Read", "search_files, terminal or read_file"),
+    ("Bash, Grep or Read", "terminal, search_files or read_file"),
+    ("one Read per file", "one read_file per file"),
+    ("in Claude Code that is", "in Hermes that is"),
 )
+# How Claude Code names the server's tools (its server name is code-context).
+CLAUDE_TOOL_PREFIX = "mcp__code-context__"
 
 _cache: dict[tuple, tuple[float, str]] = {}
 _cache_lock = threading.Lock()
@@ -163,15 +167,19 @@ def current(load: Callable[[], config.Settings] = config.load,
     with _cache_lock:
         hit = _cache.get(key)
         if hit and now - hit[0] < (CACHE_S if hit[1] else EMPTY_CACHE_S):
-            return parts(for_hermes(hit[1]))
+            return parts(for_hermes(hit[1], settings.mcp_server))
         text = fetch_fn(settings)
         _cache[key] = (now, text)
-    return parts(for_hermes(text))
+    return parts(for_hermes(text, settings.mcp_server))
 
 
-def for_hermes(text: str) -> str:
-    """The server's instructions with `HERMES_TOOLS` in front; none stay none."""
-    return f"{HERMES_TOOLS}\n{text}" if text else ""
+def for_hermes(text: str, server: str = config.DEFAULT_MCP_SERVER) -> str:
+    """The server's instructions with Hermes's tool names in place of Claude
+    Code's (`HERMES_NAMES`), and the server's tools as Hermes lists them
+    (`mcp__<server>__search`)."""
+    for claude, hermes in HERMES_NAMES:
+        text = text.replace(claude, hermes)
+    return text.replace(CLAUDE_TOOL_PREFIX, f"mcp__{server}__")
 
 
 def section(n: int, current_fn: Callable[[], list[str]] = current) -> Callable[[object], str]:

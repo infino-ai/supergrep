@@ -407,12 +407,20 @@ def test_register_gives_hermes_the_instructions_as_system_prompt_sections():
     assert not instructions.register(OlderHermesCtx(), lambda: ["first"])
 
 
-def test_hermes_tools_are_named_in_front_of_the_servers_instructions():
-    text = instructions.for_hermes("line\n" * 3000)
-    assert text.startswith(instructions.HERMES_TOOLS)
-    assert instructions.parts(text)[0].startswith(instructions.HERMES_TOOLS)
-    for tool in ("read_file", "search_files", "terminal", "execute_code"):
-        assert tool in instructions.HERMES_TOOLS
+def test_hermes_names_replace_claude_codes_in_the_servers_instructions():
+    text = (
+        "- ask - a question, first for most questions.\n"
+        "Read the files the index named with read; Claude's own Read only for a hit marked truncated.\n"
+        "sql is also how you READ here, and never the shell, Grep or Read.\n"
+        "Call each tool by the name your client lists for it - in Claude Code that is mcp__code-context__search."
+    )
+    out = instructions.for_hermes(text, "supergrep")
+    assert out == (
+        "- ask - a question, first for most questions.\n"
+        "Read the files the index named with read; read_file only for a hit marked truncated.\n"
+        "sql is also how you READ here, and never terminal, search_files or read_file.\n"
+        "Call each tool by the name your client lists for it - in Hermes that is mcp__supergrep__search."
+    )
     assert instructions.for_hermes("") == ""
 
 
