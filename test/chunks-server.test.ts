@@ -37,6 +37,7 @@ delete process.env.CX_NO_RECEIPT;
 delete process.env.CX_INDEX_DIR;
 
 const { SQL_DESCRIPTION, FIND_BY_BARE_NAME, PREFER_SEVERAL_ASKS, indexFirst, findHint, isLogIndex, logIndexInstructions } = await import("../src/mcp/server.js");
+const { readUsage } = await import("../src/core/usage.js");
 const { API_KEY_ENV, MANIFEST_NAME, TABLE, DEFAULT_TABLE, configureHosted, hostedSettingsFromFlags } = await import("../src/core/config.js");
 
 /** One chunk as the hosted search returns it. */
@@ -51,6 +52,9 @@ const HOSTED_PLACEHOLDER = '{{q:"body"}}';
  * platform sends no Retry-After) and far under its cold-start budget (two
  * minutes), so a startup that took even one retry could not finish in it. */
 const STARTUP_MS_MAX = 4_000;
+
+/** The read tokens the platform meters on an ask's response, in its header. */
+const ASK_READ_TOKENS = "2.500";
 
 /** The platform up, the chunks table there, no card computed for it yet, and
  * the hosted search and sql answering. No `schema` route: the default table
@@ -77,6 +81,7 @@ const up = () =>
         retries: 0,
         model_tokens: 100,
       },
+      ASK_READ_TOKENS,
     ],
   });
 
@@ -360,6 +365,16 @@ describe("the chunks table with the platform up", () => {
     expect(value.hits.map((h) => h.path)).toEqual([CHUNK.path]);
     expect(value.sql).toContain("FROM chunks");
     expect(value.index).toBe("platform");
+  });
+
+  it("ask files what the platform billed in the ledger: the call's read tokens and the loop's inference tokens", async () => {
+    await call(s, "ask", { question: "where is f called?" });
+    const asks = readUsage(join(s.root, ".infino")).filter((e) => e.tool === "ask");
+    expect(asks.at(-1)).toMatchObject({
+      query: "where is f called?",
+      inferenceTokens: 100,
+      platform: { readTokens: Number(ASK_READ_TOKENS) },
+    });
   });
 });
 
