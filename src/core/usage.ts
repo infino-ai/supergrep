@@ -40,7 +40,7 @@ export const receiptEnabled = (): boolean =>
 export interface UsageEntry {
   ts: string;
   /** The tool as the model saw it. */
-  tool: "find" | "search" | "sql" | "read" | "card";
+  tool: "find" | "search" | "sql" | "read" | "card" | "ask";
   query: string;
   returnedTokens: number;
   /** search only: whole-file size of the distinct files the hits came from. */
@@ -67,6 +67,10 @@ export interface UsageEntry {
    * (from its response headers, when present). Lives in the ledger, never
    * in the tool result. */
   platform?: { rttMs: number; readTokens?: number; writeTokens?: number; resultBytes?: number };
+  /** ask only: the inference tokens the platform billed for the model calls
+   * of its retrieval loop (the response's `inference_tokens`), beside the
+   * read tokens of the searches it ran. */
+  inferenceTokens?: number;
 }
 
 /** Best-effort sum of the on-disk size (as tokens) of the distinct files the
@@ -194,6 +198,19 @@ export function sqlEntry(query: string, rows: Array<Record<string, unknown>>): U
     returnedTokens: estTokens(serialized),
     rows: rows.length,
     rowsPreview: serialized.length > ROWS_PREVIEW_CAP ? serialized.slice(0, ROWS_PREVIEW_CAP) + "..." : serialized,
+  };
+}
+
+/** An ask returns the rows the platform's retrieval loop found; it is billed
+ * for the reads of that call (and of the read that completed a cut result,
+ * when there was one) and for the loop's own model calls. */
+export function askEntry(question: string, result: unknown, inferenceTokens: number): UsageEntry {
+  return {
+    ts: new Date().toISOString(),
+    tool: "ask",
+    query: question,
+    returnedTokens: estTokens(jsonify(result)),
+    inferenceTokens,
   };
 }
 

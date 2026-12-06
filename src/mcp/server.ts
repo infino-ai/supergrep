@@ -231,6 +231,7 @@ import {
   withPlatform,
   withCalls,
   withMemoryTokens,
+  askEntry,
   formatReceipt,
   recordUsage,
 } from "../core/usage.js";
@@ -3912,14 +3913,18 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
           if (notReady) return notReady;
           try {
             const t0 = performance.now();
-            const { result: returned } = await runRetrievalAgent(
+            const { result: returned, spend } = await runRetrievalAgent(
               ctx.hosted,
               { question, ...(under !== undefined ? { under } : {}), table: TABLE },
               { maxTurns: DEFAULT_SUBAGENT_MAX_TURNS, maxWallSecs: DEFAULT_SUBAGENT_MAX_WALL_SECS, k: DEFAULT_SEARCH_K },
             );
+            const asked = hostedTelemetry(ctx);
             // The first k of a statement that matched more are a sample: the
             // rest are read with the statement, or the statement is handed over.
             const result = await completeTruncated(ctx.hosted, returned);
+            // The statement's second run is a read of its own, billed beside the ask's.
+            const completed = result === returned ? undefined : hostedTelemetry(ctx);
+            if (receiptOn) recordUsage(ctx.dir, withCalls(askEntry(question, result, spend.modelTokens), asked, completed));
             return ok({ ...result, index: "platform", took_ms: Math.round((performance.now() - t0) * 1000) / 1000 });
           } catch (err) {
             return fail(`ask failed: ${(err as Error).message}${refusalHint(err)}`);
