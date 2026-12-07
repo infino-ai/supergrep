@@ -268,6 +268,11 @@ hostedOptions(
   .option("--sign-in <url>", "with --http: every call carries an Infino account's key, and a call with none is told to sign in at <url>, the OAuth resource metadata; --db then names the platform alone")
   .option("--playbook <file>", "a playbook of learned bullets (core/playbook.ts): its outer bullets join the instructions (or CX_PLAYBOOK)")
   .action(async (opts: { path?: string; http?: string; httpHost?: string; httpPath?: string; readOnly?: boolean; playbook?: string } & HostedFlags) => {
+    // On stderr, which a stdio client logs and never reads as protocol.
+    console.error(
+      "SuperGrep is deprecated: code search now lives in the Infino MCP server (@infino-ai/mcp-server). " +
+        "See https://github.com/infino-ai/supergrep#readme for how to move.",
+    );
     applyHosted(opts, resolveRoot(opts.path));
     // The flag is the env var, so one reading (`configuredPlaybook`) serves
     // the server however it was started.
