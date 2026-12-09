@@ -306,6 +306,10 @@ export function formatReceipt(entry: UsageEntry, session?: SessionUsage): string
     const files = new Set((entry.hits ?? []).map((h) => h.path)).size;
     const counted = entry.table !== undefined ? plural(files, "document", "documents") : plural(files, "file", "files");
     parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ${counted}`);
+  } else if (entry.tool === "ask") {
+    // An ask is billed for its retrieval loop's model calls as well as its
+    // reads, so the receipt names that figure beside what came back.
+    parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ~${fmtTokens(entry.inferenceTokens ?? 0)} inference tokens`);
   } else {
     parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ${plural(entry.rows ?? 0, "row", "rows")}`);
   }

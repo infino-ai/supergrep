@@ -444,12 +444,29 @@ interface CallSpec {
   /** Whether the response is rows/JSON we want as JSON rather than Arrow. */
   acceptJson: boolean;
   timeoutMs: number;
+  /** The caller's cancellation: once it aborts, the request in flight is
+   * abandoned and no retry starts. */
+  signal?: AbortSignal;
   /** The cold-start budget for this call in place of the client's: 0 for an
    * attempt that has somewhere cheaper to fall back to. */
   coldStartMs?: number;
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+/** Wait `ms`, or less when `signal` aborts first: the caller checks the
+ * signal after, so a cancelled call starts no retry. */
+const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done(): void {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
+
+/** What a call the caller cancelled (`CallSpec.signal`) fails with. */
+const CANCELLED = "cancelled by the caller";
 
 /** An integer the platform wrote in full. */
 const WHOLE_DIGITS = /^-?\d+$/;
@@ -1108,43 +1125,35 @@ export class HostedDb {
   // --- sub_agent ---
 
   /** `POST /v1/sub_agent/{db}`: the platform's retrieval loop. It answers
-   * with facts - `facts`, the first `k` rows of the query that validated,
-   * each `{table?, row}`; `statement`, that query verbatim; `coverage`, how
-   * many rows the query returned against how many are in `facts` - and the
-   * loop's accounting (`turns`, `retries`, and `model_tokens`, the one number
-   * the platform meters the call on; its costs are otherwise its own); never
-   * anything the model wrote. A loop that found no
-   * query still answers 200 with `terminate` saying how (`escalated` carries
-   * the model's account of the problem in `error`). The per-call timeout is
-   * the request's own `max_wall_secs` plus a margin for the answer to
-   * travel; with no `max_wall_secs` the server's cap applies and the
-   * client's general timeout is all it can go on. A retryable 503 is retried
-   * like any other op; 501 (no agent configured) is terminal. */
-  async subAgent(req: {
-    question: string;
-    /** Text the loop's model reads beside the question and not as part of
-     * it - the repository's own instructions, a convention, a hint. Nothing
-     * in it is required of the result; the platform anchors validation on
-     * the question alone. */
-    context?: string;
-    k?: number;
-    /** Columns a search or find fact carries beside its text and score, in
-     * place of the table's keys - for a code table, the ones that place it. */
-    projection?: string[];
-    max_turns?: number;
-    max_wall_secs?: number;
-    include_transcript?: boolean;
-    /** The one table the question is about. The database holds several and
-     * the loop, shown every table's card, picks - and on a database with two
-     * code indexes it picked the wrong one for every question about the
-     * other (2026-09-12). Named, the loop sees that table's card alone. */
-    table?: string;
-    /** The tables the question is about when it spans a few - the one this
-     * client reads and the siblings joinable with it - and not the whole
-     * database; the loop is shown their cards alone and may join them. Sent
-     * with `table`, the scope is both. */
-    tables?: string[];
-  }): Promise<RowRecord> {
+   * with facts - `facts`, the first `k` rows of the statement that validated,
+   * each `{table?, row}`; `statement`, that statement verbatim; `coverage`,
+   * how many rows the statement matched against how many are in `facts` -
+   * and `inference_tokens`, what the loop's model calls are billed on; never
+   * text a model wrote. A loop that found no statement still answers 200,
+   * with `terminate` saying how (`escalated` carries the model's account in
+   * `error`). The call's budget is the request's `max_wall_secs` plus a
+   * margin for the answer to travel, retries at capacity included. `signal`
+   * is the caller's cancellation: aborting it abandons the call and any
+   * retry. A retryable 503 is retried like any other op; 501 (no agent
+   * configured) is terminal. */
+  async subAgent(
+    req: {
+      question: string;
+      /** Text the loop reads beside the question and not as part of it: the
+       * scope of a call that names one. */
+      context?: string;
+      k?: number;
+      /** Columns every fact carries beside its text and score: for a code
+       * table, the ones that place it. */
+      projection?: string[];
+      max_turns?: number;
+      max_wall_secs?: number;
+      /** The one table the question is about; the loop is shown that
+       * table's card alone. */
+      table?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<RowRecord> {
     // Only the fields given are sent: the request type rejects unknown keys and
     // defaults the rest itself.
     const body: RowRecord = { question: req.question };
@@ -1153,9 +1162,7 @@ export class HostedDb {
     if (req.projection !== undefined) body.projection = req.projection;
     if (req.max_turns !== undefined) body.max_turns = req.max_turns;
     if (req.max_wall_secs !== undefined) body.max_wall_secs = req.max_wall_secs;
-    if (req.include_transcript !== undefined) body.include_transcript = req.include_transcript;
     if (req.table !== undefined) body.table = req.table;
-    if (req.tables !== undefined && req.tables.length > 0) body.tables = req.tables;
     const timeoutMs =
       req.max_wall_secs !== undefined ? (req.max_wall_secs + ASK_TIMEOUT_MARGIN_SECS) * MS_PER_SEC : this.timeoutMs;
     const exchange = await this.call({
@@ -1165,6 +1172,7 @@ export class HostedDb {
       contentType: JSON_CONTENT_TYPE,
       acceptJson: true,
       timeoutMs,
+      ...(signal ? { signal } : {}),
     });
     return this.parseJson(exchange, "sub_agent") as RowRecord;
   }
@@ -1254,13 +1262,22 @@ export class HostedDb {
     const coldStartDeadline = Math.min(started + coldStartMs, this.deadlineMs);
     const capacityDeadline = Math.min(started + spec.timeoutMs, this.deadlineMs);
     let retries = 0;
+    // Once the platform has said "at capacity", the call's budget covers the
+    // waits and every attempt after them: an attempt after a 429 gets what is
+    // left of it, not a fresh `timeoutMs`.
+    let sawCapacity = false;
 
     for (;;) {
+      if (spec.signal?.aborted) throw new HostedError(spec.op, 0, CANCELLED);
       // The attempt's own timeout, or what is left of the client's deadline
       // when that comes first.
       const left = this.deadlineMs - Date.now();
       if (left <= 0) throw new HostedError(spec.op, 0, PAST_DEADLINE, { pastDeadline: true });
-      const cutByDeadline = left < spec.timeoutMs;
+      const own = sawCapacity ? started + spec.timeoutMs - Date.now() : spec.timeoutMs;
+      if (own <= 0) throw new HostedError(spec.op, 0, `no response within ${spec.timeoutMs} ms`);
+      const cutByDeadline = left < own;
+      const attemptMs = cutByDeadline ? left : own;
+      const timeout = AbortSignal.timeout(attemptMs);
       const t0 = performance.now();
       let response: Response;
       try {
@@ -1270,11 +1287,12 @@ export class HostedDb {
           // fetch takes a Uint8Array body; the DOM typing only spells it as
           // BodyInit, hence the cast.
           ...(spec.body !== undefined ? { body: spec.body as BodyInit } : {}),
-          signal: AbortSignal.timeout(cutByDeadline ? left : spec.timeoutMs),
+          signal: spec.signal ? AbortSignal.any([timeout, spec.signal]) : timeout,
         });
       } catch (err) {
         const rttMs = performance.now() - t0;
         this.record({ op: spec.op, status: 0, rttMs, retries });
+        if (spec.signal?.aborted) throw new HostedError(spec.op, 0, CANCELLED, { cause: err });
         const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
         const pastDeadline = timedOut && cutByDeadline;
         throw new HostedError(
@@ -1312,7 +1330,8 @@ export class HostedDb {
         // now that the answer is not coming in time.
         if (Date.now() + waitMs <= deadline) {
           retries++;
-          await sleep(waitMs);
+          if (atCapacity) sawCapacity = true;
+          await sleep(waitMs, spec.signal);
           continue;
         }
       }

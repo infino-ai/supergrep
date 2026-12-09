@@ -940,16 +940,11 @@ export const CALLS_TOGETHER =
   "call with queries, or side by side; and once the index has named the files, read them with read, " +
   "every path in one call, never one Read per file.";
 
-/** What an ask is: a targeted question, never the caller's own passed on
- * (the owner, 2026-10-01: "its questions should be targeted and not just a
- * repeat of its task question it needs to think clearly about what it wants
- * the subagent to answer"). Measured on the demo the same day: asked for
- * "articles about brexit by indian authors", Sonnet's ask was "articles
- * about Brexit written by Indian authors or editors" - the question back -
- * and the loop found no statement that answered it in four turns; the run
- * before, its asks named what to fetch ("Find articles about Brexit ... For
- * each article, return the url, name, editor name ... the top 20") and came
- * back with rows. Said beside PREFER_SEVERAL_ASKS wherever that is said. */
+/** What an ask is: a targeted question, never the caller's own passed on.
+ * A caller that hands its whole task to the loop gets the question back
+ * unanswered more often than one that names the rows, columns and scope it
+ * needs, because the loop validates a statement against the question it is
+ * given. Said beside PREFER_SEVERAL_ASKS wherever that is said. */
 export const TARGETED_ASKS =
   "Each ask is a targeted question, never your own question passed on: decide first what you need back to answer - " +
   "which rows, which counts, which columns, over which part of the data - and ask for exactly that.";
@@ -3545,7 +3540,9 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
   // What every shape's surface is built with beyond the shape: whether
   // describe_columns is offered.
   // ask: over a code index the platform has described, with an account.
-  const askOffered = platformTools && !local && !rows && mode.kind !== "unresolved" && !logIndex;
+  // The platform serves sub_agent only to an account with its agent routes
+  // (`agentApis`), and answers every other account 403.
+  const askOffered = platformTools && agentApis && !local && !rows && mode.kind !== "unresolved" && !logIndex;
   const surfaceOptions: SurfaceOptions = { describeColumns: describeColumnsOffered, ask: askOffered };
 
   const server = new McpServer(
@@ -3877,7 +3874,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
             `${PREFER_SEVERAL_ASKS} ${TARGETED_ASKS} ` +
             "A mechanism that spans files is one ask per part: they run at the same time, and you follow up " +
             "from the rows they return. A question over a large codebase splits the same way: one ask per " +
-            "section with `under` naming its subtree, all issued together. If an ask did not bring back what " +
+            "section with `under` naming its subtree (best effort: check the paths that come back), all issued together. If an ask did not bring back what " +
             "you wanted, rephrase it - more specific, or broader - and ask again; a second ask is cheaper than " +
             "reading files yourself. Every line holding one exact string is find's. Answer from the rows and " +
             "cite path:line.",
@@ -3889,7 +3886,10 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
             under: z
               .string()
               .optional()
-              .describe("Repo-relative path prefix the question is about, to ask about one subtree only."),
+              .describe(
+              "Repo-relative path prefix the question is about. Best effort: the retrieval agent is told to keep to it, " +
+                "and nothing filters its rows, so check the paths of what comes back.",
+            ),
             path: z
               .string()
               .optional()
@@ -3898,7 +3898,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
               ),
           },
         },
-        async ({ question, under, path }) => {
+        async ({ question, under, path }, extra) => {
           let ctx: RepoCtx;
           try {
             ctx = repoFor(path);
@@ -3911,21 +3911,41 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
           }
           const notReady = await platformNotReady("ask", ctx);
           if (notReady) return notReady;
+          const hosted = ctx.hosted;
           try {
             const t0 = performance.now();
+            // Each platform call's telemetry is read the moment that call
+            // settles, as `answeredBy` reads it, so a concurrent ask on the same
+            // client cannot replace it first; a call that never ran leaves its
+            // slot empty, and the ledger counts each call once.
+            let asked: CallTelemetry | undefined;
+            let completed: CallTelemetry | undefined;
             const { result: returned, spend } = await runRetrievalAgent(
-              ctx.hosted,
+              {
+                subAgent: (req) =>
+                  hosted.subAgent(req, extra.signal).finally(() => {
+                    asked = hostedTelemetry(ctx);
+                  }),
+              },
               { question, ...(under !== undefined ? { under } : {}), table: TABLE },
               { maxTurns: DEFAULT_SUBAGENT_MAX_TURNS, maxWallSecs: DEFAULT_SUBAGENT_MAX_WALL_SECS, k: DEFAULT_SEARCH_K },
             );
-            const asked = hostedTelemetry(ctx);
             // The first k of a statement that matched more are a sample: the
             // rest are read with the statement, or the statement is handed over.
-            const result = await completeTruncated(ctx.hosted, returned);
-            // The statement's second run is a read of its own, billed beside the ask's.
-            const completed = result === returned ? undefined : hostedTelemetry(ctx);
-            if (receiptOn) recordUsage(ctx.dir, withCalls(askEntry(question, result, spend.modelTokens), asked, completed));
-            return ok({ ...result, index: "platform", took_ms: Math.round((performance.now() - t0) * 1000) / 1000 });
+            const result = await completeTruncated(
+              (statement) =>
+                hosted.querySql(statement).finally(() => {
+                  completed = hostedTelemetry(ctx);
+                }),
+              returned,
+            );
+            let usage: string | undefined;
+            if (receiptOn) {
+              const entry = withCalls(askEntry(question, result, spend.inferenceTokens), asked, completed);
+              recordUsage(ctx.dir, entry);
+              usage = formatReceipt(entry, session);
+            }
+            return ok({ ...result, index: "platform", took_ms: Math.round((performance.now() - t0) * 1000) / 1000, ...(usage ? { usage } : {}) });
           } catch (err) {
             return fail(`ask failed: ${(err as Error).message}${refusalHint(err)}`);
           }

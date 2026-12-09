@@ -79,7 +79,7 @@ const up = () =>
         terminate: "answered",
         turns: 1,
         retries: 0,
-        model_tokens: 100,
+        inference_tokens: 100,
       },
       ASK_READ_TOKENS,
     ],
@@ -376,6 +376,99 @@ describe("the chunks table with the platform up", () => {
       platform: { readTokens: Number(ASK_READ_TOKENS) },
     });
   });
+
+  it("ask returns its receipt, naming the loop's inference tokens", async () => {
+    const r = await call(s, "ask", { question: "where is f used?" });
+    expect((r.value as { usage: string }).usage).toContain("~100 inference tokens");
+  });
+});
+
+/** The read tokens the platform meters on the statement run again to read
+ * past the loop's first k. */
+const REST_READ_TOKENS = "1.250";
+
+/** The loop's statement for a question that matched a few rows more than it
+ * returned, and for one that matched more than a result is completed to. */
+const FEW_MORE = "SELECT path, start_line, end_line, content FROM chunks WHERE content LIKE '%f%'";
+const MANY_MORE = "SELECT path, start_line, end_line, content FROM chunks WHERE content LIKE '%body%'";
+
+/** A loop whose statement matched more rows than it returned: three for
+ * `FEW_MORE`, which the client reads with the statement, and a thousand for
+ * `MANY_MORE`, which it hands over instead. */
+const cutAsks = () =>
+  scriptPlatform({
+    list_tables: () => [200, [TABLE]],
+    table_card: () => [404, { error: `no lean card for table ${TABLE}` }],
+    query_sql: (body) =>
+      String(body?.query) === FEW_MORE
+        ? [200, [0, 1, 2].map((i) => ({ path: `src/${i}.ts`, start_line: 1, end_line: 3, content: "fn f() {}" })), REST_READ_TOKENS]
+        : [200, [{ n: 7 }]],
+    sub_agent: (body) => {
+      const many = String(body?.question).includes("every");
+      return [
+        200,
+        {
+          facts: [{ table: TABLE, row: { path: "src/0.ts", start_line: 1, end_line: 3, content: "fn f() {}" } }],
+          statement: many ? MANY_MORE : FEW_MORE,
+          coverage: { rows_total: many ? 1000 : 3, rows_returned: 1, truncated: true },
+          terminate: "answered",
+          inference_tokens: 100,
+        },
+        ASK_READ_TOKENS,
+      ];
+    },
+  });
+
+describe("an ask whose statement matched more rows than the loop returned", () => {
+  let s: Started;
+  beforeAll(async () => {
+    s = await start(cutAsks(), "cx-chunks-cut-");
+  });
+  afterAll(async () => {
+    await stop(s);
+  });
+
+  const lastAsk = () => readUsage(join(s.root, ".infino")).filter((e) => e.tool === "ask").at(-1);
+
+  it("reads the rest with the statement, and bills both platform calls once each", async () => {
+    const r = await call(s, "ask", { question: "which files define f?" });
+    expect(r.ops.filter((op) => op === "sub_agent" || op === "query_sql")).toEqual(["sub_agent", "query_sql"]);
+    const value = r.value as { hits: Array<{ path: string }>; completed?: string };
+    expect(value.hits.map((h) => h.path)).toEqual(["src/0.ts", "src/1.ts", "src/2.ts"]);
+    expect(value.completed).toBeDefined();
+    expect(lastAsk()?.platform?.readTokens).toBeCloseTo(Number(ASK_READ_TOKENS) + Number(REST_READ_TOKENS), 5);
+  });
+
+  it("past the cap, hands the statement over without a second call, and bills the loop's call once", async () => {
+    const r = await call(s, "ask", { question: "list every file with a body" });
+    expect(r.ops).toContain("sub_agent");
+    expect(r.ops).not.toContain("query_sql");
+    expect((r.value as { more?: string }).more).toContain(MANY_MORE);
+    expect(lastAsk()?.platform?.readTokens).toBeCloseTo(Number(ASK_READ_TOKENS), 5);
+  });
+});
+
+describe("an account without the agent routes", () => {
+  let s: Started;
+  beforeAll(async () => {
+    s = await start(
+      scriptPlatform({
+        list_tables: () => [200, [TABLE]],
+        table_card: () => [404, { error: `no lean card for table ${TABLE}` }],
+        account: () => [200, { agent_apis: false }],
+      }),
+      "cx-chunks-noagent-",
+    );
+  });
+  afterAll(async () => {
+    await stop(s);
+  });
+
+  it("offers no ask: the platform refuses sub_agent to such an account", async () => {
+    const names = (await s.client.listTools()).tools.map((t) => t.name);
+    expect(names).not.toContain("ask");
+    expect(names).toContain("search");
+  });
 });
 
 /** The platform with its routes as tools: a card computed for the table, the
@@ -391,16 +484,14 @@ const withApiRoutes = () =>
     cite: (body) => [200, { answer: body?.answer, citations: 1, held: 1, rows_read: 3, model_tokens: 0 }],
   });
 
-describe("the chunks table with CX_API_TOOLS=1 and no agent tools: the platform's routes as tools", () => {
+describe("the chunks table with CX_API_TOOLS=1: the platform's routes as tools", () => {
   let s: Started;
   beforeAll(async () => {
     process.env.CX_API_TOOLS = "1";
-    process.env.CX_AGENT_TOOLS = "0";
     s = await start(withApiRoutes(), "cx-chunks-api-");
   });
   afterAll(async () => {
     delete process.env.CX_API_TOOLS;
-    delete process.env.CX_AGENT_TOOLS;
     await stop(s);
   });
 
