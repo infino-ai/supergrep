@@ -315,7 +315,7 @@ export async function indexCmd(path: string | undefined, opts: IndexCmdOptions):
     // sync keeps the in-process embedder for its small warm batches.
     const buildEmb = wantsLocalEmbed ? createIndexingEmbedder() : undefined;
     // --full reloads the platform table too; a build that a sync asked for
-    // applies only the tree's diff to it, from the platform's record.
+    // applies only the paths whose rows differ from the tree.
     const run = await indexRepoStaged({ ...baseOpts, embedder: buildEmb, reloadPlatform: opts.full === true });
     if (!opts.json) {
       progressDone();
@@ -339,11 +339,11 @@ export async function indexCmd(path: string | undefined, opts: IndexCmdOptions):
       console.log(yellow(`! embedding for the platform table failed (${final.embedError}) - it will be keyword-only; re-run to retry`));
     }
     if (hosted) {
-      if (final.hosted?.fromRecord) {
-        const { files, chunks } = final.hosted.fromRecord;
+      if (final.hosted?.diffApplied) {
+        const { files, chunks } = final.hosted.diffApplied;
         console.log(
           green("✓") +
-            ` platform table synced from its record - ${fmtCount(files)} files applied, ${fmtCount(chunks)} chunks appended to ${platformLabel(hosted)} in ${fmtMs(final.hosted.loadWallMs)}${hostedCost(final)}`,
+            ` platform table brought up to this tree - ${fmtCount(files)} files applied, ${fmtCount(chunks)} chunks appended to ${platformLabel(hosted)} in ${fmtMs(final.hosted.loadWallMs)}${hostedCost(final)}`,
         );
       } else if (final.hosted) {
         console.log(
