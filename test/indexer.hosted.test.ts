@@ -231,7 +231,9 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
     if (typeof body === "string") call.json = JSON.parse(body);
     else if (body instanceof Uint8Array) call.ipc = arrow.tableFromIPC(body);
     calls.push(call);
-    if (op === failing) return new Response("the platform declined", { status: 500 });
+    // A failing op fails the chunks table's writes and recounts, not the reads
+    // of what the table holds that come before them.
+    if (op === failing && !isStateCall(call)) return new Response("the platform declined", { status: 500 });
     if (!registered && op !== "databases") {
       return new Response(JSON.stringify({ error: `database '${TARGET.database}' does not exist` }), { status: 404 });
     }
@@ -354,9 +356,9 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
     /** The bytes of the last upload. */
     uploaded: () => uploaded,
     db: () => new HostedDb(TARGET, { fetch: fetchImpl }),
-    /** This platform with its `failOn` op answering again. */
-    withoutFailure: () => {
-      failing = undefined;
+    /** Make `op` answer 500 from now on, as `failOn` does; none answers again. */
+    failWith: (op?: string) => {
+      failing = op;
     },
   };
 }
@@ -765,7 +767,7 @@ describe("a sync with a platform database", () => {
     expect(outcome.filesChanged).toBe(1);
     expect(outcome.filesDeleted).toBe(1);
 
-    const ops = platform.calls.slice(beforeCalls).map((c) => c.op);
+    const ops = chunkOps(platform.calls.slice(beforeCalls));
     expect(ops).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
     // The stale rows of the changed, added and deleted paths go in one
     // predicate (a re-run of an interrupted sync stays idempotent).
@@ -801,13 +803,14 @@ describe("a sync with a platform database", () => {
     expect(remote.origin).toBe("hosted");
   });
 
-  it("no-ops on an unchanged tree with one readiness round trip and no write", async () => {
+  it("no-ops on an unchanged tree with reads only: the listing, the build row and what the table holds", async () => {
     const platform = fakePlatform();
     await build(platform);
     const beforeCalls = platform.calls.length;
     const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
     expect(outcome.action).toBe("noop");
-    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables"]);
+    expect(chunkOps(platform.calls.slice(beforeCalls))).toEqual(["list_tables"]);
+    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables", "query_sql", "query_sql", "query_sql"]);
   });
 
   it("asks for a build when this machine has no record of the platform table", async () => {
@@ -898,10 +901,11 @@ describe("a sync with a platform database", () => {
     writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
 
     // The same database, answering 500 to the append this time.
-    const failing = fakePlatform([TABLE], "append");
+    platform.failWith("append");
     await expect(
-      syncRepo({ root, db, hosted: failing.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" }),
+      syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" }),
     ).rejects.toThrow(/append: server returned 500/);
+    platform.failWith();
     // The local side did apply (the two run together); the record says the
     // touched path is not applied, neither the old fingerprint nor the new.
     expect(localRowCount(db)).toBe(3);
@@ -914,7 +918,7 @@ describe("a sync with a platform database", () => {
     const retry = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })) as SyncResult;
     expect(retry.action).toBe("synced");
     expect(retry.filesChanged).toBe(1);
-    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
+    expect(chunkOps(platform.calls.slice(beforeCalls))).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
     expect(localRowCount(db)).toBe(3);
     expect(localPaths(db)).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
     expect(readFileState(dir)!.files["src/small0.txt"]).not.toEqual(UNAPPLIED);
@@ -925,8 +929,9 @@ describe("a sync with a platform database", () => {
     await build(platform);
     const original = textFile(0, SMALL_LINES, "smallmarker0");
     writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
-    const failing = fakePlatform([TABLE], "append");
-    await expect(syncRepo({ root, db, hosted: failing.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/500/);
+    platform.failWith("append");
+    await expect(syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/500/);
+    platform.failWith();
     // The local table now holds the changed rows; the platform holds none
     // for the path. Reverting the file to its original bytes would read as
     // "unchanged" against the old fingerprint - the unapplied mark prevents
@@ -957,7 +962,7 @@ describe("a sync with a platform database", () => {
     await expect(syncRepo({ root, db: broken, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/engine down/);
     // The platform apply ran to the end (no rejection left dangling) and the
     // path is marked for the next sync, which re-applies it to both.
-    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables", "delete", "append"]);
+    expect(chunkOps(platform.calls.slice(beforeCalls))).toEqual(["list_tables", "delete", "append"]);
     expect(readFileState(dir)!.files["src/small0.txt"]).toEqual(UNAPPLIED);
     const retry = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })) as SyncResult;
     expect(retry.action).toBe("synced");
@@ -969,9 +974,11 @@ describe("a sync with a platform database", () => {
     const platform = fakePlatform();
     await build(platform);
     writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
-    const failing = fakePlatform([TABLE], "query_sql");
-    await expect(syncRepo({ root, db, hosted: failing.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/query_sql: server returned 500/);
-    expect(failing.ops()).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
+    const beforeFail = platform.calls.length;
+    platform.failWith("query_sql");
+    await expect(syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/query_sql: server returned 500/);
+    platform.failWith();
+    expect(chunkOps(platform.calls.slice(beforeFail))).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
     expect(readFileState(dir)!.files["src/small0.txt"]).toEqual(UNAPPLIED);
     const retry = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })) as SyncResult;
     expect(retry.action).toBe("synced");
@@ -1231,7 +1238,7 @@ describe("a build or sync against what the platform table holds", () => {
     failing.build().push(...platform.build());
     await expect(syncRepo(opts(failing))).rejects.toThrow();
     // The next sync, against the table the failed one left: X must live on under deep/z.txt.
-    failing.withoutFailure();
+    failing.failWith();
     const synced = (await syncRepo(opts(failing))) as SyncResult;
     expect(synced.action).toBe("synced");
     expect(platformPaths(failing)).toEqual(["a.txt", "deep/z.txt"]);

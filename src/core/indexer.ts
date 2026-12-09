@@ -1512,7 +1512,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     if (moved) return rebuildRequired(`the platform table was rebuilt elsewhere with other settings (${moved}) - a build brings this index to it`);
     if (!files) return rebuildRequired(`the platform's ${TABLE} table has no per-file columns (it was loaded before rows carried them) - a build reloads it`);
     platformFiles = files;
-    localPaths = new Set((db.querySql(`SELECT DISTINCT path FROM ${TABLE}`) as Array<{ path: unknown }>).map((r) => String(r.path)));
+    localPaths = new Set((db.querySql(`SELECT DISTINCT path FROM ${TABLE} ORDER BY path`) as Array<{ path: unknown }>).map((r) => String(r.path)));
   }
 
   // Sweep crash leftovers on every sync, INCLUDING ones about to no-op: on an
