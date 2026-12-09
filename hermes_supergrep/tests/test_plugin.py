@@ -407,6 +407,23 @@ def test_register_gives_hermes_the_instructions_as_system_prompt_sections():
     assert not instructions.register(OlderHermesCtx(), lambda: ["first"])
 
 
+def test_hermes_names_replace_claude_codes_in_the_servers_instructions():
+    text = (
+        "- ask - a question, first for most questions.\n"
+        "Read the files the index named with read; Claude's own Read only for a hit marked truncated.\n"
+        "sql is also how you READ here, and never the shell, Grep or Read.\n"
+        "Call each tool by the name your client lists for it - in Claude Code that is mcp__code-context__search."
+    )
+    out = instructions.for_hermes(text, "supergrep")
+    assert out == (
+        "- ask - a question, first for most questions.\n"
+        "Read the files the index named with read; read_file only for a hit marked truncated.\n"
+        "sql is also how you READ here, and never terminal, search_files or read_file.\n"
+        "Call each tool by the name your client lists for it - in Hermes that is mcp__supergrep__search."
+    )
+    assert instructions.for_hermes("") == ""
+
+
 def test_the_answer_serves_the_sessions_of_the_next_minutes(monkeypatch):
     calls = []
 
@@ -416,8 +433,8 @@ def test_the_answer_serves_the_sessions_of_the_next_minutes(monkeypatch):
 
     settings = config.Settings(repos=(Path("/nowhere"),), client_js=Path("/nowhere/cli.js"), node="node")
     monkeypatch.setattr(instructions, "_cache", {})
-    assert instructions.current(lambda: settings, fetch) == [INSTRUCTIONS]
-    assert instructions.current(lambda: settings, fetch) == [INSTRUCTIONS]
+    assert instructions.current(lambda: settings, fetch) == [instructions.for_hermes(INSTRUCTIONS)]
+    assert instructions.current(lambda: settings, fetch) == [instructions.for_hermes(INSTRUCTIONS)]
     assert len(calls) == 1
 
 
@@ -435,9 +452,9 @@ def test_an_empty_answer_is_kept_only_briefly(monkeypatch):
     clock[0] += instructions.EMPTY_CACHE_S - 1
     assert instructions.current(lambda: settings, fetch) == []
     clock[0] += 2
-    assert instructions.current(lambda: settings, fetch) == [INSTRUCTIONS]
+    assert instructions.current(lambda: settings, fetch) == [instructions.for_hermes(INSTRUCTIONS)]
     clock[0] += instructions.EMPTY_CACHE_S * 2
-    assert instructions.current(lambda: settings, fetch) == [INSTRUCTIONS]
+    assert instructions.current(lambda: settings, fetch) == [instructions.for_hermes(INSTRUCTIONS)]
 
 
 def test_both_full_parts_fit_hermes_s_budget_for_a_session():
