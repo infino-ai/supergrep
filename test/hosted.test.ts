@@ -930,3 +930,69 @@ describe("a checked read whose check cannot answer", () => {
     expect(performance.now() - t0).toBeLessThan(5_000);
   });
 });
+
+describe("a call's budget across capacity retries, and the caller's cancellation", () => {
+  /** A fetch that answers 429 (Retry-After `retryAfter`) first, then never
+   * answers until its signal aborts, and records each attempt. */
+  const capacityThenSilence = (retryAfter: string) => {
+    const attempts: number[] = [];
+    const impl: typeof fetch = (_input, init) => {
+      attempts.push(Date.now());
+      if (attempts.length === 1) return Promise.resolve(new Response("no room", { status: 429, headers: { "retry-after": retryAfter } }));
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        signal?.addEventListener("abort", () => reject(signal.reason as Error), { once: true });
+      });
+    };
+    return { impl, attempts };
+  };
+
+  /** The call's own budget in the budget test, and the wait the platform asks for first. */
+  const BUDGET_MS = 2000;
+  const RETRY_AFTER_SECS = "1";
+  /** Slack for timers in the assertion: well under the fresh budget the
+   * attempt after the 429 used to get, which ended the call at 3 s. */
+  const SLACK_MS = 500;
+
+  it("gives the attempt after a 429 what is left of the call's budget, not a fresh one", async () => {
+    const { impl, attempts } = capacityThenSilence(RETRY_AFTER_SECS);
+    const db = new HostedDb({ ...target, apiKey: KEY }, { fetch: impl, timeoutMs: BUDGET_MS });
+    const t0 = Date.now();
+    const err = await db.querySql("SELECT 1").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(HostedError);
+    expect((err as Error).message).toMatch(/no response within 2000 ms/);
+    expect(attempts).toHaveLength(2);
+    expect(Date.now() - t0).toBeLessThan(BUDGET_MS + SLACK_MS);
+  });
+
+  it("starts nothing for a signal already aborted", async () => {
+    const { db, calls } = client([json({ terminate: "answered" })]);
+    const controller = new AbortController();
+    controller.abort();
+    const err = await db.subAgent({ question: "q", max_wall_secs: 1 }, controller.signal).catch((e: unknown) => e);
+    expect((err as Error).message).toMatch(/cancelled by the caller/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("abandons the wait after a 429 when the caller cancels, and starts no retry", async () => {
+    const { impl, attempts } = capacityThenSilence("5");
+    const db = new HostedDb({ ...target, apiKey: KEY }, { fetch: impl, timeoutMs: 60_000 });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 50);
+    const t0 = Date.now();
+    const err = await db.subAgent({ question: "q", max_wall_secs: 30 }, controller.signal).catch((e: unknown) => e);
+    expect((err as Error).message).toMatch(/cancelled by the caller/);
+    expect(attempts).toHaveLength(1);
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
+  it("abandons a call in flight when the caller cancels", async () => {
+    const { impl, attempts } = capacityThenSilence("0");
+    const db = new HostedDb({ ...target, apiKey: KEY }, { fetch: impl, timeoutMs: 60_000 });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 50);
+    const err = await db.subAgent({ question: "q", max_wall_secs: 30 }, controller.signal).catch((e: unknown) => e);
+    expect((err as Error).message).toMatch(/cancelled by the caller/);
+    expect(attempts).toHaveLength(2);
+  });
+});

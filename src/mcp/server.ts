@@ -70,6 +70,8 @@ import {
   DEFAULT_TABLE,
   DEFAULT_CAPS,
   DEFAULT_SEARCH_K,
+  DEFAULT_SUBAGENT_MAX_TURNS,
+  DEFAULT_SUBAGENT_MAX_WALL_SECS,
   DEFAULT_FIND_LIMIT,
   MAX_FIND_LIMIT,
   hostedTarget,
@@ -91,6 +93,7 @@ import {
   memoryEnabled,
   webFetchEnabled,
 } from "../core/config.js";
+import { completeTruncated, runRetrievalAgent } from "../core/retrieval-agent.js";
 import { StartupCache, startupCachePath, startupCacheSecs } from "../core/startup-cache.js";
 import { keyFilePath, readStoredAccount } from "../core/keystore.js";
 import { accountFeatures, createDatabase } from "../core/account-api.js";
@@ -228,6 +231,7 @@ import {
   withPlatform,
   withCalls,
   withMemoryTokens,
+  askEntry,
   formatReceipt,
   recordUsage,
 } from "../core/usage.js";
@@ -936,6 +940,28 @@ export const CALLS_TOGETHER =
   "call with queries, or side by side; and once the index has named the files, read them with read, " +
   "every path in one call, never one Read per file.";
 
+/** What an ask is: a targeted question, never the caller's own passed on.
+ * A caller that hands its whole task to the loop gets the question back
+ * unanswered more often than one that names the rows, columns and scope it
+ * needs, because the loop validates a statement against the question it is
+ * given. Said beside PREFER_SEVERAL_ASKS wherever that is said. */
+export const TARGETED_ASKS =
+  "Each ask is a targeted question, never your own question passed on: decide first what you need back to answer - " +
+  "which rows, which counts, which columns, over which part of the data - and ask for exactly that.";
+
+/** The fan-out as a preference, not a permission. "Spawn several in
+ * parallel for independent questions" said the parallel call was allowed;
+ * the outer model kept asking one broad question and waiting, or walking
+ * the files itself between asks. Several asks in one reply are the cheaper
+ * shape on every axis - the wait is the slowest of them, not the sum, and
+ * every ask replaces a turn of the outer model's own searching, which
+ * re-sends the whole transcript. One sentence, shared by the instructions
+ * and the ask tool's own text on both table shapes. */
+export const PREFER_SEVERAL_ASKS =
+  "Prefer several asks in one reply, one per part of the question, over one broad ask or a chain of " +
+  "your own searches. Ask narrow: one named thing, one mechanism, one file's role per ask - a narrow " +
+  "ask comes back in seconds with the lines, a broad one comes back thin and sends you looking yourself.";
+
 /** The tools' names as a client lists them, not as these instructions write
  * them. The instructions and every tool text say "search", "sql", "find" - the
  * bare names - and Claude Code registers each tool as `mcp__code-context__<name>`;
@@ -1144,6 +1170,8 @@ export interface InstructionSurface {
  * is registered. */
 export interface SurfaceOptions {
   describeColumns?: boolean;
+  /** Whether ask is offered (the code index with an account). */
+  ask?: boolean;
 }
 
 /** The instructions for `surface`, the one layout every shape takes: the
@@ -1188,12 +1216,19 @@ export const DESCRIBE_COLUMNS_LINE =
   "family's prefix (`property_*`), a column's name, or `*`; call it before a statement names a mapped " +
   "column, and before counting a column of a table with a `kind_column`.\n";
 
+/** The ask line of a code checkout's instructions, first: the tool for most
+ * questions, several at once. */
+export const ASK_LINE =
+  "- ask - a question or task in plain language, first for most questions; returns the rows it retrieved " +
+  "(path:line and the code), not an answer: compose from them. It runs the searches and the statements " +
+  `itself. ${PREFER_SEVERAL_ASKS} ${TARGETED_ASKS}\n`;
+
 /** The surface of a code checkout. Told nothing, the model's first move is
  * ls and cat CLAUDE.md, before any of these tools: it looks around a
  * checkout it knows nothing about. It has been told: the table's columns, what is in it and how to read it are in the
  * sql tool's text, so the looking around is named as not needed. */
 export function codeSurface(table: string, siblings: readonly string[], options: SurfaceOptions = {}): InstructionSurface {
-  const { describeColumns = false } = options;
+  const { describeColumns = false, ask = false } = options;
   return {
     frame:
       "code-context is a local index of this repository: every file's lines are in it" +
@@ -1203,6 +1238,7 @@ export function codeSurface(table: string, siblings: readonly string[], options:
       ", and what the repository holds is in the sql tool's text, so begin with these tools, not with ls, " +
       "cat or a look at CLAUDE.md.",
     doors: [
+      ...(ask ? [ASK_LINE] : []),
       "- find - every line containing an exact string, where you would grep.\n",
       "- search - how does X work, where is Y handled, code by meaning.\n",
       "- sql - counts, rankings, and aggregates across the repo, " +
@@ -3503,7 +3539,11 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
   );
   // What every shape's surface is built with beyond the shape: whether
   // describe_columns is offered.
-  const surfaceOptions: SurfaceOptions = { describeColumns: describeColumnsOffered };
+  // ask: over a code index the platform has described, with an account.
+  // Not gated on `agentApis`: every account has the platform's agent routes,
+  // so sub_agent is open to any account.
+  const askOffered = platformTools && !local && !rows && mode.kind !== "unresolved" && !logIndex;
+  const surfaceOptions: SurfaceOptions = { describeColumns: describeColumnsOffered, ask: askOffered };
 
   const server = new McpServer(
     { name: "code-context", version: PACKAGE_VERSION },
@@ -3808,6 +3848,108 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
             return fail(`search failed: ${(err as Error).message}${refusalHint(err)}`);
           }
         }),
+      );
+    }
+
+    // ask: one question handed to the platform's retrieval loop over this
+    // repository's index (`POST /v1/sub_agent/{db}`), which runs the searches
+    // and statements itself and returns the rows it found - never a summary.
+    // Over the code index with an account only: the loop reads the platform
+    // copy. Read-only, so a harness that runs a reply's read-only calls at the
+    // same time runs several asks at once (READ_ONLY).
+    if (askOffered) {
+      server.registerTool(
+        "ask",
+        {
+          title: "Ask the repository index: one retrieval, the rows back",
+          annotations: READ_ONLY,
+          description:
+            "Ask the repository index a question or task in plain language: a read-only retrieval subagent " +
+            "on the platform chooses and runs the searches itself - keyword, hybrid, vector and SQL, as the " +
+            "question needs - over the whole repository and returns the rows it found, with exact path, " +
+            "start_line, end_line and the code, in the shape of search hits, plus aggregate rows (counts, " +
+            "rankings) and the SQL whose rows answer the question - never a summary. " +
+            "Use it for most questions, before your own sql or search: where is Y handled, how does X work, " +
+            "which files do Z, what calls what. " +
+            `${PREFER_SEVERAL_ASKS} ${TARGETED_ASKS} ` +
+            "A mechanism that spans files is one ask per part: they run at the same time, and you follow up " +
+            "from the rows they return. A question over a large codebase splits the same way: one ask per " +
+            "section with `under` naming its subtree (best effort: check the paths that come back), all issued together. If an ask did not bring back what " +
+            "you wanted, rephrase it - more specific, or broader - and ask again; a second ask is cheaper than " +
+            "reading files yourself. Every line holding one exact string is find's. Answer from the rows and " +
+            "cite path:line.",
+          inputSchema: {
+            question: z
+              .string()
+              .min(1)
+              .describe("One targeted question or task, in plain language: what you need back, not your whole task."),
+            under: z
+              .string()
+              .optional()
+              .describe(
+              "Repo-relative path prefix the question is about. Best effort: the retrieval agent is told to keep to it, " +
+                "and nothing filters its rows, so check the paths of what comes back.",
+            ),
+            path: z
+              .string()
+              .optional()
+              .describe(
+                "Absolute path to the repository root to ask about. Defaults to the server's configured root.",
+              ),
+          },
+        },
+        async ({ question, under, path }, extra) => {
+          let ctx: RepoCtx;
+          try {
+            ctx = repoFor(path);
+          } catch (err) {
+            return fail((err as Error).message);
+          }
+          if (!ctx.hosted) {
+            if (signedIn) return fail(`ask: ${SIGNED_IN_ROOT}`);
+            return fail(`ask needs an account; the default repository has one but '${path}' does not.`);
+          }
+          const notReady = await platformNotReady("ask", ctx);
+          if (notReady) return notReady;
+          const hosted = ctx.hosted;
+          try {
+            const t0 = performance.now();
+            // Each platform call's telemetry is read the moment that call
+            // settles, as `answeredBy` reads it, so a concurrent ask on the same
+            // client cannot replace it first; a call that never ran leaves its
+            // slot empty, and the ledger counts each call once.
+            let asked: CallTelemetry | undefined;
+            let completed: CallTelemetry | undefined;
+            const { result: returned, spend } = await runRetrievalAgent(
+              {
+                subAgent: (req) =>
+                  hosted.subAgent(req, extra.signal).finally(() => {
+                    asked = hostedTelemetry(ctx);
+                  }),
+              },
+              { question, ...(under !== undefined ? { under } : {}), table: TABLE },
+              { maxTurns: DEFAULT_SUBAGENT_MAX_TURNS, maxWallSecs: DEFAULT_SUBAGENT_MAX_WALL_SECS, k: DEFAULT_SEARCH_K },
+            );
+            // The first k of a statement that matched more are a sample: the
+            // rest are read with the statement, or the statement is handed over.
+            const result = await completeTruncated(
+              (statement) =>
+                hosted.querySql(statement).finally(() => {
+                  completed = hostedTelemetry(ctx);
+                }),
+              returned,
+            );
+            let usage: string | undefined;
+            if (receiptOn) {
+              const entry = withCalls(askEntry(question, result, spend.inferenceTokens), asked, completed);
+              recordUsage(ctx.dir, entry);
+              usage = formatReceipt(entry, session);
+            }
+            return ok({ ...result, index: "platform", took_ms: Math.round((performance.now() - t0) * 1000) / 1000, ...(usage ? { usage } : {}) });
+          } catch (err) {
+            return fail(`ask failed: ${(err as Error).message}${refusalHint(err)}`);
+          }
+        },
       );
     }
 

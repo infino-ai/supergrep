@@ -40,7 +40,7 @@ export const receiptEnabled = (): boolean =>
 export interface UsageEntry {
   ts: string;
   /** The tool as the model saw it. */
-  tool: "find" | "search" | "sql" | "read" | "card";
+  tool: "find" | "search" | "sql" | "read" | "card" | "ask";
   query: string;
   returnedTokens: number;
   /** search only: whole-file size of the distinct files the hits came from. */
@@ -67,6 +67,10 @@ export interface UsageEntry {
    * (from its response headers, when present). Lives in the ledger, never
    * in the tool result. */
   platform?: { rttMs: number; readTokens?: number; writeTokens?: number; resultBytes?: number };
+  /** ask only: the inference tokens the platform billed for the model calls
+   * of its retrieval loop (the response's `inference_tokens`), beside the
+   * read tokens of the searches it ran. */
+  inferenceTokens?: number;
 }
 
 /** Best-effort sum of the on-disk size (as tokens) of the distinct files the
@@ -197,6 +201,19 @@ export function sqlEntry(query: string, rows: Array<Record<string, unknown>>): U
   };
 }
 
+/** An ask returns the rows the platform's retrieval loop found; it is billed
+ * for the reads of that call (and of the read that completed a cut result,
+ * when there was one) and for the loop's own model calls. */
+export function askEntry(question: string, result: unknown, inferenceTokens: number): UsageEntry {
+  return {
+    ts: new Date().toISOString(),
+    tool: "ask",
+    query: question,
+    returnedTokens: estTokens(jsonify(result)),
+    inferenceTokens,
+  };
+}
+
 /** A card call returns the table's description, so what it cost the caller
  * is that serialized. It retrieves no code, so it records no places and no
  * rows: a card is not a hit, and counting it as one would put a saving on
@@ -289,6 +306,10 @@ export function formatReceipt(entry: UsageEntry, session?: SessionUsage): string
     const files = new Set((entry.hits ?? []).map((h) => h.path)).size;
     const counted = entry.table !== undefined ? plural(files, "document", "documents") : plural(files, "file", "files");
     parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ${counted}`);
+  } else if (entry.tool === "ask") {
+    // An ask is billed for its retrieval loop's model calls as well as its
+    // reads, so the receipt names that figure beside what came back.
+    parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ~${fmtTokens(entry.inferenceTokens ?? 0)} inference tokens`);
   } else {
     parts.push(`returned ~${fmtTokens(entry.returnedTokens)} tokens | ${plural(entry.rows ?? 0, "row", "rows")}`);
   }

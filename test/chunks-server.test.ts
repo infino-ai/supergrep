@@ -36,7 +36,8 @@ process.env.CX_AUTO_INDEX = "0";
 delete process.env.CX_NO_RECEIPT;
 delete process.env.CX_INDEX_DIR;
 
-const { SQL_DESCRIPTION, FIND_BY_BARE_NAME, indexFirst, findHint, isLogIndex, logIndexInstructions } = await import("../src/mcp/server.js");
+const { SQL_DESCRIPTION, FIND_BY_BARE_NAME, PREFER_SEVERAL_ASKS, indexFirst, findHint, isLogIndex, logIndexInstructions } = await import("../src/mcp/server.js");
+const { readUsage } = await import("../src/core/usage.js");
 const { API_KEY_ENV, MANIFEST_NAME, TABLE, DEFAULT_TABLE, configureHosted, hostedSettingsFromFlags } = await import("../src/core/config.js");
 
 /** One chunk as the hosted search returns it. */
@@ -52,6 +53,9 @@ const HOSTED_PLACEHOLDER = '{{q:"body"}}';
  * minutes), so a startup that took even one retry could not finish in it. */
 const STARTUP_MS_MAX = 4_000;
 
+/** The read tokens the platform meters on an ask's response, in its header. */
+const ASK_READ_TOKENS = "2.500";
+
 /** The platform up, the chunks table there, no card computed for it yet, and
  * the hosted search and sql answering. No `schema` route: the default table
  * is not probed, and a probe would be the one unscripted request. The sql
@@ -65,6 +69,20 @@ const up = () =>
     query_sql: (body) => (String(body?.query).includes("hybrid_search") ? [200, [{ ...CHUNK }]] : [200, [{ n: 7 }]]),
     validate: () => [200, { valid: true, check: "unchecked" }],
     graph_expand: () => NO_GRAPH,
+    // ask: the platform's retrieval loop, answering with the chunk as its one fact.
+    sub_agent: () => [
+      200,
+      {
+        facts: [{ table: TABLE, row: { path: CHUNK.path, start_line: CHUNK.start_line, end_line: CHUNK.end_line, content: CHUNK.content } }],
+        statement: "SELECT path, start_line, end_line, content FROM chunks WHERE symbol = 'f'",
+        coverage: { rows_total: 1, rows_returned: 1, truncated: false },
+        terminate: "answered",
+        turns: 1,
+        retries: 0,
+        inference_tokens: 100,
+      },
+      ASK_READ_TOKENS,
+    ],
   });
 
 /** The platform cold, or its worker dying, at the moment the server spawns:
@@ -90,8 +108,8 @@ async function expectChunksText(s: Started): Promise<void> {
   // The files the index named, read from it several at once - registered
   // on a chunks table, where paths are files.
   expect(byName.get("read")).toContain("several files in one call");
-  // No ask and no answer: the retrieval loop is not a tool of this server.
-  expect(byName.has("ask")).toBe(false);
+  // ask: the platform's retrieval loop, several at once; no answer tool.
+  expect(byName.get("ask")).toContain(PREFER_SEVERAL_ASKS);
   expect(byName.has("answer")).toBe(false);
   // No explore: the tool that had the platform write the answer is gone (see
   // the note on `retrieve` in src/mcp/server.ts), and a line in the
@@ -105,7 +123,7 @@ async function expectChunksText(s: Started): Promise<void> {
   expect(instructions).toContain("Read the files the index named with read, every path in one call");
   expect(instructions).toContain("code-context is a local index of this repository");
   expect(instructions).not.toContain("- explore -");
-  expect(instructions).not.toContain("- ask -");
+  expect(instructions).toContain("- ask -");
   expect(instructions).not.toContain("- answer -");
   expect(instructions).toContain("- search - how does X work, where is Y handled, code by meaning.");
   expectSharedSentences(instructions);
@@ -332,6 +350,102 @@ describe("the chunks table with the platform up", () => {
   it("sent no write and left no manifest", () => {
     expectNothingBuilt(s);
   });
+
+  it("ask hands the question to the platform's loop over the code table and returns its rows as hits", async () => {
+    const r = await call(s, "ask", { question: "where is f defined?" });
+    expect(r.ok).toBe(true);
+    expect(r.ops).toContain("sub_agent");
+    expect(s.sent.filter((x) => x.op === "sub_agent").at(-1)?.body).toMatchObject({
+      question: "where is f defined?",
+      table: TABLE,
+      max_turns: 4,
+      max_wall_secs: 120,
+    });
+    const value = r.value as { hits: Array<{ path: string }>; sql: string; index: string };
+    expect(value.hits.map((h) => h.path)).toEqual([CHUNK.path]);
+    expect(value.sql).toContain("FROM chunks");
+    expect(value.index).toBe("platform");
+  });
+
+  it("ask files what the platform billed in the ledger: the call's read tokens and the loop's inference tokens", async () => {
+    await call(s, "ask", { question: "where is f called?" });
+    const asks = readUsage(join(s.root, ".infino")).filter((e) => e.tool === "ask");
+    expect(asks.at(-1)).toMatchObject({
+      query: "where is f called?",
+      inferenceTokens: 100,
+      platform: { readTokens: Number(ASK_READ_TOKENS) },
+    });
+  });
+
+  it("ask returns its receipt, naming the loop's inference tokens", async () => {
+    const r = await call(s, "ask", { question: "where is f used?" });
+    expect((r.value as { usage: string }).usage).toContain("~100 inference tokens");
+  });
+});
+
+/** The read tokens the platform meters on the statement run again to read
+ * past the loop's first k. */
+const REST_READ_TOKENS = "1.250";
+
+/** The loop's statement for a question that matched a few rows more than it
+ * returned, and for one that matched more than a result is completed to. */
+const FEW_MORE = "SELECT path, start_line, end_line, content FROM chunks WHERE content LIKE '%f%'";
+const MANY_MORE = "SELECT path, start_line, end_line, content FROM chunks WHERE content LIKE '%body%'";
+
+/** A loop whose statement matched more rows than it returned: three for
+ * `FEW_MORE`, which the client reads with the statement, and a thousand for
+ * `MANY_MORE`, which it hands over instead. */
+const cutAsks = () =>
+  scriptPlatform({
+    list_tables: () => [200, [TABLE]],
+    table_card: () => [404, { error: `no lean card for table ${TABLE}` }],
+    query_sql: (body) =>
+      String(body?.query) === FEW_MORE
+        ? [200, [0, 1, 2].map((i) => ({ path: `src/${i}.ts`, start_line: 1, end_line: 3, content: "fn f() {}" })), REST_READ_TOKENS]
+        : [200, [{ n: 7 }]],
+    sub_agent: (body) => {
+      const many = String(body?.question).includes("every");
+      return [
+        200,
+        {
+          facts: [{ table: TABLE, row: { path: "src/0.ts", start_line: 1, end_line: 3, content: "fn f() {}" } }],
+          statement: many ? MANY_MORE : FEW_MORE,
+          coverage: { rows_total: many ? 1000 : 3, rows_returned: 1, truncated: true },
+          terminate: "answered",
+          inference_tokens: 100,
+        },
+        ASK_READ_TOKENS,
+      ];
+    },
+  });
+
+describe("an ask whose statement matched more rows than the loop returned", () => {
+  let s: Started;
+  beforeAll(async () => {
+    s = await start(cutAsks(), "cx-chunks-cut-");
+  });
+  afterAll(async () => {
+    await stop(s);
+  });
+
+  const lastAsk = () => readUsage(join(s.root, ".infino")).filter((e) => e.tool === "ask").at(-1);
+
+  it("reads the rest with the statement, and bills both platform calls once each", async () => {
+    const r = await call(s, "ask", { question: "which files define f?" });
+    expect(r.ops.filter((op) => op === "sub_agent" || op === "query_sql")).toEqual(["sub_agent", "query_sql"]);
+    const value = r.value as { hits: Array<{ path: string }>; completed?: string };
+    expect(value.hits.map((h) => h.path)).toEqual(["src/0.ts", "src/1.ts", "src/2.ts"]);
+    expect(value.completed).toBeDefined();
+    expect(lastAsk()?.platform?.readTokens).toBeCloseTo(Number(ASK_READ_TOKENS) + Number(REST_READ_TOKENS), 5);
+  });
+
+  it("past the cap, hands the statement over without a second call, and bills the loop's call once", async () => {
+    const r = await call(s, "ask", { question: "list every file with a body" });
+    expect(r.ops).toContain("sub_agent");
+    expect(r.ops).not.toContain("query_sql");
+    expect((r.value as { more?: string }).more).toContain(MANY_MORE);
+    expect(lastAsk()?.platform?.readTokens).toBeCloseTo(Number(ASK_READ_TOKENS), 5);
+  });
 });
 
 /** The platform with its routes as tools: a card computed for the table, the
@@ -347,16 +461,14 @@ const withApiRoutes = () =>
     cite: (body) => [200, { answer: body?.answer, citations: 1, held: 1, rows_read: 3, model_tokens: 0 }],
   });
 
-describe("the chunks table with CX_API_TOOLS=1 and no agent tools: the platform's routes as tools", () => {
+describe("the chunks table with CX_API_TOOLS=1: the platform's routes as tools", () => {
   let s: Started;
   beforeAll(async () => {
     process.env.CX_API_TOOLS = "1";
-    process.env.CX_AGENT_TOOLS = "0";
     s = await start(withApiRoutes(), "cx-chunks-api-");
   });
   afterAll(async () => {
     delete process.env.CX_API_TOOLS;
-    delete process.env.CX_AGENT_TOOLS;
     await stop(s);
   });
 
@@ -364,7 +476,7 @@ describe("the chunks table with CX_API_TOOLS=1 and no agent tools: the platform'
     const { tools } = await s.client.listTools();
     const names = tools.map((t) => t.name);
     expect(names).toEqual(expect.arrayContaining(["find", "search", "sql", "table_card", "validate", "cite"]));
-    expect(names).not.toContain("ask");
+    expect(names).toContain("ask");
     expect(names).not.toContain("answer");
     const sql = tools.find((t) => t.name === "sql")?.description ?? "";
     expect(sql).not.toContain("'validation'");
@@ -374,7 +486,7 @@ describe("the chunks table with CX_API_TOOLS=1 and no agent tools: the platform'
     expect(instructions).toContain("- table_card -");
     expect(instructions).toContain("- validate -");
     expect(instructions).toContain("- cite -");
-    expect(instructions).not.toContain("- ask -");
+    expect(instructions).toContain("- ask -");
     // The tables were listed and the card was still read at startup for the
     // sql text; under the tools it is the model's to ask for, so nothing
     // folds it in.
