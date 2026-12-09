@@ -411,7 +411,13 @@ const GRAPH_TIMEOUT_MS = 5_000;
 const GRAPH_BACKOFF_MS = 60_000;
 /** The answers that say the graph is not there for this account or
  * deployment, and will not be within a session. */
-const GRAPH_LASTING_STATUSES = new Set([401, 403, 404, 501]);
+const GRAPH_LASTING_STATUSES = new Set([401, 403, 501]);
+/** The answer that says one table has nothing to expand from: it has no
+ * card yet (a table made during the session is carded by a later sweep) or
+ * is not there. It says nothing of the other tables, so only that table is
+ * not asked about again: a session that read a new table first would
+ * otherwise get no expansion from any table. */
+const GRAPH_TABLE_STATUS = 404;
 /** What a result carries from the graph - `connected`, or `graph` saying
  * why there is none - and the metered call behind it, for the receipt. */
 type GraphResult = { section: { connected: GraphExpansion } | { graph: string } | Record<string, never>; call?: CallTelemetry };
@@ -3166,6 +3172,12 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
       if (!connected) return { section: { graph: trace.join("; ") || "nothing reached" }, call: metered() };
       return { section: { connected }, call: metered() };
     } catch (err) {
+      if (err instanceof HostedError && err.status === GRAPH_TABLE_STATUS) {
+        graphUncovered.add(source);
+        const why = `graph expansion off for ${source} this session: ${err.message}`;
+        console.error(why);
+        return { section: { graph: why }, call: metered() };
+      }
       const lasting = err instanceof HostedError && GRAPH_LASTING_STATUSES.has(err.status);
       if (lasting) graphOff = true;
       else graphPausedUntil = Date.now() + GRAPH_BACKOFF_MS;

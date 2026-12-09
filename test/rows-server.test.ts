@@ -565,6 +565,16 @@ describe("graph expansion that fails", () => {
     }
   });
 
+  it("stops asking about one table, not the session, when the platform has no card for it", async () => {
+    const s = await started(404);
+    try {
+      expect((await searchOnce(s)).graph).toMatch(/^graph expansion off for \S+ this session/);
+      expect((await searchOnce(s)).ops).toEqual(["hybrid_search"]);
+    } finally {
+      await stop(s);
+    }
+  });
+
   it("turns off for the session on an answer that will not change", async () => {
     const s = await started(403);
     try {
