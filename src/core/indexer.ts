@@ -41,6 +41,21 @@
 // idempotent: it deletes before it appends). Same-process atomicity does not
 // apply to the platform table: other processes read it, and the platform
 // makes each append one commit.
+//
+// THE PLATFORM TABLE SAYS WHAT IT HOLDS. Every platform row carries its file's
+// content hash (`file_hash`), how many chunks the file has (`file_chunks`) and
+// the write that put it there (`write_id`, one per build or sync). One query
+// (PLATFORM_FILES_SQL) reads them back per path, so the table, not a copy of
+// its state kept beside it, is what a build or sync diffs against. A machine
+// with no index of its own (a fresh CI runner, a new checkout) builds its
+// local index whole and applies only the paths whose rows differ from its
+// tree; `cx index --full` (reloadPlatform) reloads instead. A sync diffs the
+// table the same way, so rows another machine left - a sync that stopped
+// partway, two writers that interleaved on one path, a client that wrote no
+// hash - read as not held and are re-applied. BUILD_TABLE keeps the manifest
+// of the build that created the table (its analyzer and vectors): dropped
+// first by a reload and written last, so a table with no build row is one
+// being loaded, or one whose load stopped.
 
 import {
   appendFileSync,
@@ -194,6 +209,10 @@ export interface IndexOptions {
    * registered by whoever named it: a name it does not know fails the build
    * rather than creating a database. */
   registerDatabase?: boolean;
+  /** Platform table only: a build reloads the whole table (`cx index --full`)
+   * even when the table it finds fits this build, and applying only the paths
+   * whose rows differ from this tree would do. */
+  reloadPlatform?: boolean;
   /** `load` is the platform pass (drop, create, append waves) after the local
    * stages; the other phases are the local build's. */
   onPhase?: (phase: "scan" | "chunk" | "commit-text" | "embed" | "commit-vectors" | "load") => void;
@@ -205,7 +224,7 @@ export interface IndexOptions {
  * client's per-call telemetry. Lives in the stats (and so in `cx index --json`
  * and the ledger), never in a tool result. */
 export interface HostedLoadStats {
-  /** Append requests made (one per APPEND_BATCH wave). */
+  /** Append requests made: one per APPEND_BATCH wave, and the build row's. */
   appendCalls: number;
   /** Write tokens the platform metered across the drop, create, delete and
    * append calls, from its `x-infino-write-tokens` headers. Absent when no
@@ -214,6 +233,10 @@ export interface HostedLoadStats {
   /** Wall clock of the table writes (drop through the last append), ms;
    * scanning, chunking and embedding are counted in indexMs / embedMs. */
   loadWallMs: number;
+  /** Present when a build brought a table that fits it up to its tree instead
+   * of reloading it: the files whose rows it replaced or removed, and the
+   * chunks it appended. */
+  diffApplied?: { files: number; chunks: number };
 }
 
 export interface IndexStats {
@@ -585,7 +608,7 @@ async function scanToSpill(opts: IndexOptions, caps: IndexCaps): Promise<Scanned
         if (fileChunks.length === 0) continue;
         files++;
         chunkCount += fileChunks.length;
-        for (const c of fileChunks) {
+        for (const c of withFile(fileChunks, hash)) {
           languages[c.lang || "other"] = (languages[c.lang || "other"] ?? 0) + 1;
           await chunkWriter.write(JSON.stringify(c) + "\n");
         }
@@ -659,9 +682,41 @@ async function loadPlatform(
   onPhase?.("load");
   const tLoad = performance.now();
   const meter = newHostedMeter();
-  // A build replaces the platform table the way it replaces the local one:
-  // the two are the same index, and a build is a full rebuild of both.
+  const writeId = newWriteId();
   const tables = opts.registerDatabase ? await listTablesRegistering(hosted) : await hosted.listTables();
+
+  // A table that fits this build is brought up to this tree by the paths
+  // whose rows differ from it, whichever machine loaded it: a build here then
+  // costs the platform only what changed. Not with client vectors (this build
+  // embedded the whole tree already), and not when the caller asked for a
+  // reload.
+  if (!opts.reloadPlatform && dim === undefined && tables.includes(TABLE) && tables.includes(BUILD_TABLE)) {
+    const built = await readBuildManifest(hosted);
+    const held = built && buildFits(built, platform, opts.analyzer) ? await readPlatformFiles(hosted) : undefined;
+    if (built && held) {
+      const applied = await applyTreeDiff(indexDirPath, hosted, held, scanned, platform, writeId, meter, onProgress);
+      const counts = await Promise.all([hosted.querySql(PLATFORM_COUNTS_SQL), hosted.querySql(PLATFORM_LANGUAGES_SQL)]);
+      // The table's build, with this tree's counts and cap.
+      const { truncatedFiles: _truncated, maxFiles: _cap, ...table } = built;
+      writePlatformManifest(indexDirPath, {
+        ...table,
+        ...tableCounts(counts[0], counts[1]),
+        ...(stats.truncatedFiles ? { truncatedFiles: stats.truncatedFiles, maxFiles: stats.maxFiles } : {}),
+        indexedAt: new Date().toISOString(),
+        indexMs: stats.indexMs,
+      });
+      return { ...meter, loadWallMs: Math.round(performance.now() - tLoad), diffApplied: applied };
+    }
+  }
+
+  // A build replaces the platform table the way it replaces the local one:
+  // the two are the same index, and a build is a full rebuild of both. The
+  // build row goes first and comes back last, so a load that stops leaves a
+  // table no sync writes over and no build diffs against.
+  if (tables.includes(BUILD_TABLE)) {
+    await hosted.dropTable(BUILD_TABLE, true);
+    meterHostedCall(meter, hosted);
+  }
   if (tables.includes(TABLE)) {
     await hosted.dropTable(TABLE, true);
     meterHostedCall(meter, hosted);
@@ -671,29 +726,258 @@ async function loadPlatform(
   // Where the platform embeds, a build of many chunks goes in one load job
   // (loadSpill) and a small one in appends (loadJobMinChunks); with client
   // vectors, always in append waves that carry them.
-  if (chunkCount > 0 && platform && chunkCount >= loadJobMinChunks()) await loadSpill(hosted, spill);
-  else if (chunkCount > 0) await appendSpillHosted(hosted, spill, chunkCount, columns, dim, platform, meter, onProgress);
+  if (chunkCount > 0 && platform && chunkCount >= loadJobMinChunks()) await loadSpill(hosted, spill, writeId);
+  else if (chunkCount > 0) await appendSpillHosted(hosted, spill, chunkCount, columns, dim, platform, writeId, meter, onProgress);
 
-  const loadStats: HostedLoadStats = { ...meter, loadWallMs: Math.round(performance.now() - tLoad) };
   const embedderInfo = platform
     ? { provider: PLATFORM_EMBEDDER_PROVIDER, model: PLATFORM_EMBEDDER_MODEL }
     : vectors && dim !== undefined
       ? localEmbedderInfo(vectors.embedder, dim)
       : undefined;
-  writePlatformManifest(
-    indexDirPath,
-    toManifest({ ...stats, vectors: platform || dim !== undefined ? "ready" : "none", hosted: loadStats }, analyzer, embedderInfo, "hosted"),
-  );
+  const vectorState: VectorState = platform || dim !== undefined ? "ready" : "none";
+  await writeBuildRow(hosted, toManifest({ ...stats, vectors: vectorState }, analyzer, embedderInfo, "hosted"), meter);
+  const loadStats: HostedLoadStats = { ...meter, loadWallMs: Math.round(performance.now() - tLoad) };
+  writePlatformManifest(indexDirPath, toManifest({ ...stats, vectors: vectorState, hosted: loadStats }, analyzer, embedderInfo, "hosted"));
   return loadStats;
+}
+
+// --- what the platform table holds ---------------------------------------------------
+
+/** The table that keeps the manifest of the build that created the chunks
+ * table (its analyzer and who fills its vectors), as one JSON row. A reload
+ * drops it first and writes it last, so a chunks table without it is one
+ * being loaded, or one whose load stopped: no sync writes over it, and no
+ * build diffs against it. */
+export const BUILD_TABLE = "index_build";
+const BUILD_COLUMNS: JsonColumn[] = [{ name: "manifest", type: "large_utf8" }];
+
+/** The per-file columns every platform row carries beside the text: its
+ * file's content hash, how many chunks the file has, and the write (one build
+ * or sync) that appended it. PLATFORM_FILES_SQL reads them back per path. */
+const FILE_COLUMNS: JsonColumn[] = [
+  { name: "file_hash", type: "large_utf8" },
+  { name: "file_chunks", type: "int32" },
+  { name: "write_id", type: "large_utf8" },
+];
+
+/** A spilled chunk: the chunk, its file's content hash, and how many chunks
+ * its file has (counted as the table counts them, by first line). */
+type SpilledChunk = Chunk & { fileHash: string; fileChunks: number };
+
+/** A file's chunks as the spill keeps them. */
+function withFile(chunks: Chunk[], fileHash: string): SpilledChunk[] {
+  const fileChunks = new Set(chunks.map((c) => c.startLine)).size;
+  return chunks.map((c) => ({ ...c, fileHash, fileChunks }));
+}
+
+/** One id per build or sync, carried by every row it appends: a path whose
+ * rows carry two was written by two runs at once, and is re-applied. */
+function newWriteId(): string {
+  return `${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
+}
+
+/** What the platform table holds per path, read from its rows (see
+ * PLATFORM_FILES_SQL). Two rows of one chunk count once: a load may cut a
+ * chunk into passages, each a row with the chunk's path and first line. */
+const PLATFORM_FILES_SQL =
+  `SELECT path, MIN(file_hash) AS hash, COUNT(DISTINCT file_hash) AS hashes, COUNT(*) - COUNT(file_hash) AS unhashed, ` +
+  `COUNT(DISTINCT write_id) AS writes, MAX(file_chunks) AS expected, COUNT(DISTINCT start_line) AS chunks FROM ${TABLE} GROUP BY path`;
+const PLATFORM_PATHS_SQL = `SELECT COUNT(DISTINCT path) AS f FROM ${TABLE}`;
+
+/** A path's rows on the platform: the content hash they carry, and whether
+ * they are whole - one hash on every row, one write, and every chunk the file
+ * has. Rows that are not whole are re-applied whatever the tree says. */
+interface PlatformFile {
+  hash: string;
+  chunks: number;
+  whole: boolean;
+}
+
+/** Every path the platform table holds rows for, or `undefined` when the
+ * table has no per-file columns (loaded before rows carried them): only a
+ * reload brings it to them. A read that answers fewer paths than the table
+ * holds is thrown: a path left out would read as missing, or not as stale. */
+async function readPlatformFiles(hosted: HostedDb): Promise<Map<string, PlatformFile> | undefined> {
+  let rows: RowRecord[];
+  let total: number;
+  try {
+    [rows, total] = await Promise.all([
+      hosted.querySql(PLATFORM_FILES_SQL),
+      hosted.querySql(PLATFORM_PATHS_SQL).then((r) => Number(r[0]?.f ?? 0)),
+    ]);
+  } catch (err) {
+    const fields = (await hosted.schema(TABLE).catch(() => undefined)) as unknown;
+    const names = Array.isArray(fields) ? fields.map((f) => (f as { name?: unknown } | null)?.name) : undefined;
+    if (names && FILE_COLUMNS.some((c) => !names.includes(c.name))) return undefined;
+    throw err;
+  }
+  if (rows.length !== total) {
+    throw new Error(`the platform answered ${rows.length} of the ${total} paths its ${TABLE} table holds - nothing was written`);
+  }
+  const files = new Map<string, PlatformFile>();
+  for (const row of rows) {
+    const hash = row.hash === null || row.hash === undefined ? "" : String(row.hash);
+    const chunks = Number(row.chunks ?? 0);
+    const whole =
+      hash !== "" && Number(row.hashes) === 1 && Number(row.unhashed) === 0 && Number(row.writes) === 1 && chunks === Number(row.expected);
+    files.set(String(row.path), { hash, chunks, whole });
+  }
+  return files;
+}
+
+/** Whether `file`'s rows are those of a file with `hash` and `chunks` chunks. */
+const holds = (file: PlatformFile | undefined, hash: string, chunks?: number): boolean =>
+  file !== undefined && file.whole && file.hash === hash && (chunks === undefined || file.chunks === chunks);
+
+/** The build row: the manifest of the build that created the chunks table,
+ * or `undefined` when there is not exactly one this version reads. */
+async function readBuildManifest(hosted: HostedDb): Promise<Manifest | undefined> {
+  const rows = await hosted.querySql(`SELECT manifest FROM ${BUILD_TABLE}`);
+  if (rows.length !== 1) return undefined;
+  let manifest: Manifest;
+  try {
+    manifest = JSON.parse(String(rows[0].manifest)) as Manifest;
+  } catch {
+    return undefined;
+  }
+  if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) return undefined;
+  if (manifest.version !== INDEX_FORMAT_VERSION || manifest.table !== TABLE || manifest.origin !== "hosted") return undefined;
+  if (manifest.analyzer !== undefined && !isAnalyzer(manifest.analyzer)) return undefined;
+  return manifest;
+}
+
+/** Write the build row, after the load it describes. */
+async function writeBuildRow(hosted: HostedDb, manifest: Manifest, meter: HostedMeter): Promise<void> {
+  await hosted.createTable(BUILD_TABLE, BUILD_COLUMNS, { fts: [] });
+  meterHostedCall(meter, hosted);
+  await hosted.appendRows(BUILD_TABLE, [{ manifest: JSON.stringify({ ...manifest, origin: "hosted" }) }]);
+  meterHostedCall(meter, hosted);
+}
+
+/** Whether the table a build row describes is the one this build would
+ * create: the same vectors (the platform's own, or none) and, when the caller
+ * names one, the same analyzer. */
+function buildFits(manifest: Manifest, platform: boolean, analyzer: Analyzer | undefined): boolean {
+  const platformVectors = manifest.vectors === "ready" && manifest.embedder?.provider === PLATFORM_EMBEDDER_PROVIDER;
+  if (platform ? !platformVectors : manifest.vectors !== "none") return false;
+  return analyzer === undefined || analyzer === analyzerOf(manifest);
+}
+
+/** How the table a build row describes differs from the one `local` (this
+ * machine's platform manifest) says it loaded - its vectors, or its analyzer
+ * - or `undefined` when it does not. A build elsewhere that recreated the
+ * table with other settings takes no rows encoded for the old one. */
+function buildMoved(built: Manifest, local: Manifest): string | undefined {
+  const vectorsOf = (m: Manifest) =>
+    m.vectors === "ready" ? `${m.embedder?.provider ?? "?"}/${m.embedder?.model ?? "?"}${m.embedder?.dim !== undefined ? ` (${m.embedder.dim}d)` : ""}` : `vectors ${m.vectors}`;
+  if (vectorsOf(built) !== vectorsOf(local)) return `vectors: table ${vectorsOf(built)}, here ${vectorsOf(local)}`;
+  if (analyzerOf(built) !== analyzerOf(local)) return `analyzer: table ${analyzerOf(built)}, here ${analyzerOf(local)}`;
+  return undefined;
+}
+
+/** A build into a table that fits it: the paths whose rows differ from this
+ * tree's chunks (in the build's spill) are replaced, and the paths the tree no
+ * longer has are removed. The local index was built whole; only the platform
+ * table is written here. */
+async function applyTreeDiff(
+  indexDirPath: string,
+  hosted: HostedDb,
+  held: Map<string, PlatformFile>,
+  scanned: Scanned,
+  platform: boolean,
+  writeId: string,
+  meter: HostedMeter,
+  onProgress?: (done: number, total: number) => void,
+): Promise<{ files: number; chunks: number }> {
+  // The tree's files that carry chunks, by the spill: one path per content,
+  // as the build chunked it.
+  const tree = new Map<string, { hash: string; chunks: number }>();
+  for (const wave of spillWaves(scanned.spill, scanned.chunkCount)) {
+    for (const c of wave.rows as SpilledChunk[]) tree.set(c.path, { hash: c.fileHash, chunks: c.fileChunks });
+  }
+  const fresh = new Set<string>();
+  for (const [path, file] of tree) if (!holds(held.get(path), file.hash, file.chunks)) fresh.add(path);
+  const touched = [...fresh, ...[...held.keys()].filter((path) => !tree.has(path))];
+  if (touched.length === 0) return { files: 0, chunks: 0 };
+
+  const subset = newSpill(indexDirPath);
+  let chunks = 0;
+  try {
+    const writer = guardedWriter(subset.chunksPath);
+    try {
+      for (const wave of spillWaves(scanned.spill, scanned.chunkCount)) {
+        for (const chunk of wave.rows) {
+          if (!fresh.has(chunk.path)) continue;
+          chunks++;
+          await writer.write(JSON.stringify(chunk) + "\n");
+        }
+      }
+      await writer.close();
+    } catch (err) {
+      writer.destroy();
+      throw err;
+    }
+    const applied = await applyPlatformDiff(hosted, stalePredicates(touched), subset, chunks, platform ? { platform: true } : {}, writeId, onProgress);
+    meter.appendCalls += applied.appendCalls;
+    if (applied.writeTokens !== undefined) meter.writeTokens = (meter.writeTokens ?? 0) + applied.writeTokens;
+  } finally {
+    subset.release();
+  }
+  return { files: touched.length, chunks };
+}
+
+/** The paths a sync re-applies on a platform database: the local diff's, and
+ * every path whose rows on the platform do not match what this machine's state
+ * says both tables hold. A canonical path of `next` is held when the platform
+ * holds its content whole and the local table has it too, both as `prev`
+ * recorded it; a canonical path neither table has is held only when `prev`
+ * already had it, canonical and unmarked (content that chunks to nothing).
+ * Every path either table has rows for that `next` does not keep is deleted.
+ * `local` is the local table's paths. */
+function platformDiff(
+  prev: FileState,
+  next: FileState,
+  held: Map<string, PlatformFile>,
+  local: Set<string>,
+): { added: string[]; changed: string[]; deleted: string[] } {
+  const after = canonicalPaths(next.files);
+  const prevCanonical = canonicalPaths(prev.files);
+  // A path a failed sync marked may have carried content another canonical
+  // path now holds: with any mark, nothing absent from both tables is trusted.
+  const marked = Object.values(prev.files).some((entry) => entry.hash === UNAPPLIED_ENTRY.hash);
+  const added: string[] = [];
+  const changed: string[] = [];
+  const deleted: string[] = [];
+  for (const path of after) {
+    const hash = next.files[path].hash;
+    const before = prev.files[path];
+    const kept = before !== undefined && before.hash === hash;
+    const ok = held.has(path)
+      ? kept && local.has(path) && holds(held.get(path), hash)
+      : kept && !local.has(path) && !marked && prevCanonical.has(path);
+    if (ok) continue;
+    if (before === undefined) added.push(path);
+    else if (before.hash !== hash) changed.push(path);
+    else added.push(path);
+  }
+  const holding = new Set([...pathsThatMayHoldRows(prev.files), ...held.keys(), ...local]);
+  for (const path of holding) if (!after.has(path)) deleted.push(path);
+  return { added, changed, deleted };
+}
+
+/** A spilled chunk as a platform row: the text columns, its file's columns,
+ * and the write that appends it. */
+function toPlatformRow(c: SpilledChunk, writeId: string) {
+  return { ...toTextRow(c), file_hash: c.fileHash, file_chunks: c.fileChunks, write_id: writeId };
 }
 
 /** Load spilled chunks into the existing table (a build's, just created, or
  * a large sync's) by one load job from this machine's disk
  * (platform-load.ts), and wait for it; the rows file is removed either way. */
-async function loadSpill(hosted: HostedDb, spill: Spill): Promise<void> {
+async function loadSpill(hosted: HostedDb, spill: Spill, writeId: string): Promise<void> {
   const rowsPath = spill.chunksPath.replace(/\.chunks\.ndjson$/, ".rows.ndjson");
   try {
-    await writeRows(spill.chunksPath, rowsPath, toTextRow as (chunk: never) => TextRow);
+    await writeRows(spill.chunksPath, rowsPath, ((c: SpilledChunk) => toPlatformRow(c, writeId)) as (chunk: never) => TextRow);
     await loadRows(hosted, { table: TABLE, rowsPath, ifExists: "append" });
   } finally {
     rmSync(rowsPath, { force: true });
@@ -740,7 +1024,7 @@ function meterHostedCall(meter: HostedMeter, hosted: HostedDb): void {
  * column when there is one - client vectors of a known width, or an
  * embedding column the platform fills from `content`. */
 function hostedColumns(vectors: { platform: true } | { dim?: number }): JsonColumn[] {
-  const columns: JsonColumn[] = Object.entries(TEXT_SCHEMA).map(([name, type]) => ({ name, type }));
+  const columns: JsonColumn[] = [...Object.entries(TEXT_SCHEMA).map(([name, type]) => ({ name, type })), ...FILE_COLUMNS];
   if ("platform" in vectors) {
     columns.push({ name: EMBEDDING_COLUMN, type: { type: "embedding", source: [CONTENT_COLUMN] } });
   } else if (vectors.dim !== undefined) {
@@ -774,16 +1058,18 @@ async function appendSpillHosted(
   columns: JsonColumn[],
   dim: number | undefined,
   platform: boolean,
+  writeId: string,
   meter: HostedMeter,
   onProgress?: (done: number, total: number) => void,
 ): Promise<void> {
   let appended = 0;
+  const toRow = (c: Chunk) => toPlatformRow(c as SpilledChunk, writeId);
   for (const wave of spillWaves(spill, expectedRows, dim)) {
     if (platform) {
-      await hosted.appendRows(TABLE, wave.rows.map(toTextRow));
+      await hosted.appendRows(TABLE, wave.rows.map(toRow));
     } else {
       // rowsToIpc takes the Float32Array views as they are - no boxing.
-      await hosted.appendIpc(TABLE, rowsToIpc(columns, waveRows(wave, dim, (v) => v)));
+      await hosted.appendIpc(TABLE, rowsToIpc(columns, waveRows(wave, dim, (v) => v, toRow)));
     }
     meterHostedCall(meter, hosted);
     appended += wave.rows.length;
@@ -977,10 +1263,15 @@ function* spillWaves(spill: Spill, expectedRows: number, dim?: number): Generato
  * column when the wave carries vectors. `vector` shapes each row's f32 view
  * for the consumer - boxed to number[] for the engine binding, kept as the
  * view for the Arrow IPC encoder. */
-function waveRows(wave: SpillWave, dim: number | undefined, vector: (v: Float32Array) => unknown): RowRecord[] {
+function waveRows(
+  wave: SpillWave,
+  dim: number | undefined,
+  vector: (v: Float32Array) => unknown,
+  toRow: (c: Chunk) => RowRecord = toTextRow,
+): RowRecord[] {
   const f32 = wave.f32;
-  if (dim === undefined || !f32) return wave.rows.map(toTextRow);
-  return wave.rows.map((c, j) => ({ ...toTextRow(c), [EMBEDDING_COLUMN]: vector(f32.subarray(j * dim, (j + 1) * dim)) }));
+  if (dim === undefined || !f32) return wave.rows.map(toRow);
+  return wave.rows.map((c, j) => ({ ...toRow(c), [EMBEDDING_COLUMN]: vector(f32.subarray(j * dim, (j + 1) * dim)) }));
 }
 
 /** Replay a spill into a local table in APPEND_BATCH waves - synchronously,
@@ -1164,11 +1455,15 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   // tokenized with the table's, whatever the caller now wants.
   let platformManifest: Manifest | undefined;
   let platformClientVectors = false;
+  // What the platform table holds per path, and the local table's paths: the
+  // diff below is taken against both, not only against this machine's state.
+  let platformFiles: Map<string, PlatformFile> | undefined;
+  let localPaths: Set<string> | undefined;
   if (hosted) {
     platformManifest = readPlatformManifest(indexDirPath);
     if (!platformManifest) {
       return rebuildRequired(
-        `no record of the platform table in ${indexDirPath} (it was loaded from another machine, never loaded, or its last load failed) - a build loads it`,
+        `no record of the platform table in ${indexDirPath} (it was loaded from another machine, never loaded, or its last load failed) - a build brings it up to this tree`,
       );
     }
     if (platformManifest.vectors === "building") return rebuildRequired(SYNC_REASON_PLATFORM_LOADING);
@@ -1182,7 +1477,13 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
         `the local index was written without --db after the platform table was loaded (local ${manifest.indexedAt}, platform ${platformManifest.indexedAt}) - a build reloads it`,
       );
     }
-    if (!(await hosted.listTables()).includes(TABLE)) return rebuildRequired(`no ${TABLE} table on the platform database`);
+    const tables = await hosted.listTables();
+    if (!tables.includes(TABLE)) return rebuildRequired(`no ${TABLE} table on the platform database`);
+    // A chunks table with no build row is being loaded, or its load stopped:
+    // nothing says what it holds, so no sync writes over it.
+    if (!tables.includes(BUILD_TABLE)) {
+      return rebuildRequired(`the platform's ${TABLE} table has no build row (a load of it stopped, or is under way) - a build reloads it`);
+    }
     const indexedPlatform = platformManifest.embedder?.provider === PLATFORM_EMBEDDER_PROVIDER;
     if (platformManifest.vectors === "ready") {
       if (indexedPlatform && provider !== "platform") {
@@ -1201,6 +1502,17 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     if (opts.analyzer !== undefined && opts.analyzer !== recordedAnalyzer) {
       return rebuildRequired(`analyzer changed (platform table: ${recordedAnalyzer}, current: ${opts.analyzer})`);
     }
+    // The checks above read this machine's manifest of the table; the build
+    // row says how the table was created last, by whichever machine. One
+    // recreated elsewhere with other vectors or another analyzer takes no rows
+    // encoded for the old one, so only a build brings this machine to it.
+    const [built, files] = await Promise.all([readBuildManifest(hosted), readPlatformFiles(hosted)]);
+    if (!built) return rebuildRequired(`the platform's ${TABLE} table has no build row this version reads - a build reloads it`);
+    const moved = buildMoved(built, platformManifest);
+    if (moved) return rebuildRequired(`the platform table was rebuilt elsewhere with other settings (${moved}) - a build brings this index to it`);
+    if (!files) return rebuildRequired(`the platform's ${TABLE} table has no per-file columns (it was loaded before rows carried them) - a build reloads it`);
+    platformFiles = files;
+    localPaths = new Set((db.querySql(`SELECT DISTINCT path FROM ${TABLE} ORDER BY path`) as Array<{ path: unknown }>).map((r) => String(r.path)));
   }
 
   // Sweep crash leftovers on every sync, INCLUDING ones about to no-op: on an
@@ -1229,8 +1541,11 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
   // The per-path diff tells us which FILES moved; the tables are keyed on the
   // paths that carry chunks, which is one path per distinct content. Re-express
   // it over those, so a duplicate never costs a chunk and a promoted copy is
-  // not mistaken for an unchanged one.
-  const effective = effectiveDiff(prev, diff.next);
+  // not mistaken for an unchanged one. With a platform database, the paths
+  // whose rows differ from what this machine's state says are re-applied too:
+  // another machine's sync, one that stopped partway, or two that wrote one
+  // path at once leave the table apart from this state.
+  const effective = platformFiles && localPaths ? platformDiff(prev, diff.next, platformFiles, localPaths) : effectiveDiff(prev, diff.next);
 
   if (effective.added.length === 0 && effective.changed.length === 0 && effective.deleted.length === 0) {
     writeFileState(indexDirPath, diff.next); // refresh stat fingerprints
@@ -1279,7 +1594,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
           continue;
         }
         if (looksBinary(buf)) continue;
-        for (const c of await chunkFile(path, buf.toString("utf8"))) {
+        for (const c of withFile(await chunkFile(path, buf.toString("utf8")), hashContent(buf))) {
           chunksAdded++;
           await chunkWriter.write(JSON.stringify(c) + "\n");
         }
@@ -1315,6 +1630,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
           spill,
           chunksAdded,
           platformManifest?.embedder?.provider === PLATFORM_EMBEDDER_PROVIDER ? { platform: true } : { dim: platformClientVectors ? dim : undefined },
+          newWriteId(),
           opts.onProgress,
         )
       : undefined;
@@ -1403,6 +1719,7 @@ async function applyPlatformDiff(
   spill: Spill,
   chunksAdded: number,
   vectors: { platform: true } | { dim?: number },
+  writeId: string,
   onProgress?: (done: number, total: number) => void,
 ): Promise<HostedLoadStats> {
   const tLoad = performance.now();
@@ -1416,8 +1733,8 @@ async function applyPlatformDiff(
     const dim = platform ? undefined : vectors.dim;
     // A sync as large as a build's worth of chunks loads them as a build does,
     // after its deletes; a usual sync's few are appended.
-    if (platform && chunksAdded >= loadJobMinChunks()) await loadSpill(hosted, spill);
-    else await appendSpillHosted(hosted, spill, chunksAdded, hostedColumns(vectors), dim, platform, meter, onProgress);
+    if (platform && chunksAdded >= loadJobMinChunks()) await loadSpill(hosted, spill, writeId);
+    else await appendSpillHosted(hosted, spill, chunksAdded, hostedColumns(vectors), dim, platform, writeId, meter, onProgress);
   }
   return { ...meter, loadWallMs: Math.round(performance.now() - tLoad) };
 }

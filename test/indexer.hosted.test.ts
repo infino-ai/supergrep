@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { APPEND_BATCH, TABLE } from "../src/core/config.js";
 import { HostedDb } from "../src/core/hosted.js";
 import {
+  BUILD_TABLE,
   SYNC_REASON_PLATFORM_LOADING,
   indexRepo,
   indexRepoStaged,
@@ -68,7 +69,16 @@ const TEXT_COLUMNS = [
   { name: "content", type: "large_utf8" },
 ];
 
-const TEXT_FIELDS = TEXT_COLUMNS.map((c) => c.name);
+/** The per-file columns every platform row carries beside the text. */
+const FILE_COLUMNS = [
+  { name: "file_hash", type: "large_utf8" },
+  { name: "file_chunks", type: "int32" },
+  { name: "write_id", type: "large_utf8" },
+];
+
+/** The platform chunks table's columns before its vector column. */
+const CHUNK_COLUMNS = [...TEXT_COLUMNS, ...FILE_COLUMNS];
+const CHUNK_FIELDS = CHUNK_COLUMNS.map((c) => c.name);
 
 function vectorFor(t: string): number[] {
   const v = new Array<number>(DIM).fill(0.01);
@@ -122,8 +132,52 @@ interface Call {
 type Row = Record<string, unknown>;
 
 const STORAGE = "https://storage.example.test";
+
+/** The table a call is about: the `table` query parameter, the body's
+ * `table_name`, or the table a statement reads. */
+function tableOf(call: Call): string | undefined {
+  const named = new URL(call.url).searchParams.get("table");
+  if (named) return named;
+  const json = call.json as { table_name?: string; query?: string } | undefined;
+  return json?.table_name ?? json?.query?.match(/FROM (\w+)/)?.[1];
+}
+
+/** Whether a call reads what the platform table holds rather than writing or
+ * recounting it: the build row's calls, and the per-path read a build or sync
+ * diffs against. */
+const isStateCall = (call: Call): boolean => {
+  if (tableOf(call) === BUILD_TABLE) return true;
+  const query = (call.json as { query?: string } | undefined)?.query ?? "";
+  return call.op === "query_sql" && (query.includes("GROUP BY path") || /^SELECT COUNT\(DISTINCT path\) AS f FROM/.test(query));
+};
+
+/** The ops of the calls that write or recount the chunks table, and the listings. */
+const chunkOps = (calls: Call[]): string[] => calls.filter((c) => !isStateCall(c)).map((c) => c.op);
+
+/** The append calls into the chunks table. */
+const chunkAppends = (calls: Call[]): Call[] => calls.filter((c) => c.op === "append" && tableOf(c) === TABLE);
+
+/** The chunks table's rows, read back per path as PLATFORM_FILES_SQL does. */
+function filesOf(rows: Row[]): Row[] {
+  const byPath = new Map<string, Row[]>();
+  for (const r of rows) byPath.set(String(r.path), [...(byPath.get(String(r.path)) ?? []), r]);
+  return [...byPath].map(([path, held]) => {
+    const hashes = held.map((r) => r.file_hash).filter((h) => h !== null && h !== undefined).map(String);
+    return {
+      path,
+      hash: hashes.length > 0 ? [...hashes].sort()[0] : null,
+      hashes: new Set(hashes).size,
+      unhashed: held.length - hashes.length,
+      writes: new Set(held.map((r) => r.write_id).filter((w) => w !== null && w !== undefined)).size,
+      expected: Math.max(...held.map((r) => Number(r.file_chunks ?? 0))),
+      chunks: new Set(held.map((r) => r.start_line)).size,
+    };
+  });
+}
+
 /** A platform database with one table registry and a row mirror of the chunks
- * table (path and lang only - enough to answer the sync's recount), driven by
+ * table (path, lang, first line and the per-file columns - enough to answer
+ * the sync's recount and the per-path read), and the build row, driven by
  * op. Every write response carries a write-tokens header. `failOn` makes one
  * op answer 500, to see what a platform failure leaves behind. Loads from
  * this machine's disk are answered too: an upload opens one session per file on STORAGE, whose
@@ -133,11 +187,25 @@ const STORAGE = "https://storage.example.test";
  * embedding `emb`. */
 export function fakePlatform(tables: string[] = [], failOn?: string, loadState = "succeeded", databaseExists = true, passages = 1) {
   const calls: Call[] = [];
+  let failing = failOn;
   let registered = databaseExists;
   const live = new Set(tables);
   let rows: Row[] = [];
+  /** The build row's table, while it is there. */
+  let build: Row[] = [];
+  /** The chunks table's columns, as created: a statement naming a per-file
+   * column the table lacks answers 400, as the platform's schema check does. */
+  let chunkColumns: string[] = [...CHUNK_FIELDS];
   let uploaded = "";
   const loads: Row[] = [];
+  const mirror = (r: Row): Row => ({
+    path: String(r.path),
+    lang: String(r.lang),
+    start_line: Number(r.start_line),
+    file_hash: r.file_hash ?? null,
+    file_chunks: r.file_chunks ?? null,
+    write_id: r.write_id ?? null,
+  });
 
   const respond = (value: unknown, write = false): Response =>
     new Response(JSON.stringify(value), {
@@ -163,7 +231,9 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
     if (typeof body === "string") call.json = JSON.parse(body);
     else if (body instanceof Uint8Array) call.ipc = arrow.tableFromIPC(body);
     calls.push(call);
-    if (op === failOn) return new Response("the platform declined", { status: 500 });
+    // A failing op fails the chunks table's writes and recounts, not the reads
+    // of what the table holds that come before them.
+    if (op === failing && !isStateCall(call)) return new Response("the platform declined", { status: 500 });
     if (!registered && op !== "databases") {
       return new Response(JSON.stringify({ error: `database '${TARGET.database}' does not exist` }), { status: 404 });
     }
@@ -171,18 +241,29 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
     switch (op) {
       case "list_tables":
         return respond([...live]);
-      case "drop_table":
-        live.delete((call.json as { table_name: string }).table_name);
-        rows = [];
+      case "drop_table": {
+        const name = (call.json as { table_name: string }).table_name;
+        live.delete(name);
+        if (name === BUILD_TABLE) build = [];
+        else rows = [];
         return respond({}, true);
-      case "create_table":
-        live.add((call.json as { table_name: string }).table_name);
-        rows = [];
+      }
+      case "create_table": {
+        const name = (call.json as { table_name: string }).table_name;
+        live.add(name);
+        if (name === BUILD_TABLE) build = [];
+        else {
+          rows = [];
+          chunkColumns = createBody(call).schema.map((c) => String(c.name));
+        }
         return respond({}, true);
+      }
       case "append": {
-        const appended: Row[] = call.ipc
-          ? call.ipc.toArray().map((r) => ({ path: String(r.path), lang: String(r.lang), start_line: Number(r.start_line) }))
-          : (call.json as { data: Row[] }).data;
+        if (tableOf(call) === BUILD_TABLE) {
+          build.push(...(call.json as { data: Row[] }).data);
+          return respond({}, true);
+        }
+        const appended: Row[] = call.ipc ? call.ipc.toArray().map((r) => mirror(r as Row)) : (call.json as { data: Row[] }).data.map(mirror);
         rows.push(...appended);
         return respond({}, true);
       }
@@ -219,18 +300,22 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
           const r = JSON.parse(line) as Row;
           // The platform may cut a chunk into passages: a row each, all with
           // the chunk's path and first line.
-          for (let i = 0; i < passages; i++) rows.push({ path: r.path, lang: r.lang, start_line: r.start_line });
+          for (let i = 0; i < passages; i++) rows.push(mirror(r));
         }
         return respond({ job: `hydrate/${load.table}`, state: "pending" }, true);
       }
       case "schema":
-        return respond([...TEXT_COLUMNS, { name: "emb", type: "embedding", source: ["content"] }]);
+        return respond([...chunkColumns.filter((c) => c !== "embedding").map((name) => ({ name, type: "large_utf8" })), { name: "emb", type: "embedding", source: ["content"] }]);
       case "table_card":
         return new Response("no card yet", { status: 404 });
       case "vector_search":
         return respond([]);
       case "query_sql": {
         const sql = (call.json as { query: string }).query;
+        if (tableOf(call) === BUILD_TABLE) return respond(build);
+        const missing = ["file_hash", "file_chunks", "write_id"].find((c) => sql.includes(c) && !chunkColumns.includes(c));
+        if (missing) return new Response(JSON.stringify({ error: `Schema error: No field named ${missing}.` }), { status: 400 });
+        if (sql.includes("GROUP BY path")) return respond(filesOf(rows));
         // COUNT(DISTINCT path || ':' || start_line) counts chunks, COUNT(*) rows.
         const byChunk = sql.includes("COUNT(DISTINCT path ||");
         const counted = byChunk ? [...new Map(rows.map((r) => [`${r.path}:${r.start_line}`, r])).values()] : rows;
@@ -249,13 +334,32 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
   return {
     fetch: fetchImpl,
     calls,
-    ops: () => calls.map((c) => c.op),
+    /** The ops of the calls that write or recount the chunks table (see chunkOps). */
+    ops: () => chunkOps(calls),
+    /** Every op, the build row's and the per-path reads included. */
+    allOps: () => calls.map((c) => c.op),
     rows: () => rows,
+    /** The build row's table, while it is there. */
+    build: () => build,
+    /** Drop the build row, as a load that stopped (or is under way) leaves it. */
+    forgetBuild: () => {
+      live.delete(BUILD_TABLE);
+      build = [];
+    },
+    /** Turn the chunks table into one loaded before rows carried per-file columns. */
+    olderTable: () => {
+      chunkColumns = [...TEXT_COLUMNS.map((c) => c.name), "embedding"];
+      for (const r of rows) for (const c of FILE_COLUMNS) delete r[c.name];
+    },
     /** The loads submitted, in order. */
     loads,
     /** The bytes of the last upload. */
     uploaded: () => uploaded,
     db: () => new HostedDb(TARGET, { fetch: fetchImpl }),
+    /** Make `op` answer 500 from now on, as `failOn` does; none answers again. */
+    failWith: (op?: string) => {
+      failing = op;
+    },
   };
 }
 
@@ -331,7 +435,7 @@ describe("a build with a platform database (client vectors)", () => {
 
     const created = createBody(platform.calls[2]);
     expect(created.table_name).toBe(TABLE);
-    expect(created.schema).toEqual([...TEXT_COLUMNS, { name: "embedding", type: "vector", dim: DIM }]);
+    expect(created.schema).toEqual([...CHUNK_COLUMNS, { name: "embedding", type: "vector", dim: DIM }]);
     expect(created.indexes).toEqual({
       fts: [{ column: "content", analyzer: "ascii_lower" }],
       vector: [{ column: "embedding", metric: "cosine" }],
@@ -340,13 +444,13 @@ describe("a build with a platform database (client vectors)", () => {
     // Every wave is an Arrow IPC stream with the table's schema; the first is
     // a full batch and the rows add up to the chunk count - the same rows the
     // local table got.
-    const appends = platform.calls.filter((c) => c.op === "append");
+    const appends = chunkAppends(platform.calls);
     expect(appends).toHaveLength(waves);
     for (const a of appends) {
       expect(a.headers["content-type"]).toBe("application/vnd.apache.arrow.stream");
       expect(a.url).toBe(`https://api.example.test/v1/append/cx?table=${TABLE}`);
       const fields = a.ipc!.schema.fields;
-      expect(fields.map((f) => f.name)).toEqual([...TEXT_FIELDS, "embedding"]);
+      expect(fields.map((f) => f.name)).toEqual([...CHUNK_FIELDS, "embedding"]);
       expect((fields[fields.length - 1].type as arrow.FixedSizeList).listSize).toBe(DIM);
     }
     expect(appends[0].ipc!.numRows).toBe(APPEND_BATCH);
@@ -362,8 +466,11 @@ describe("a build with a platform database (client vectors)", () => {
 
     // The platform-side cost: one meter per write, appends counted.
     expect(stats.hosted).toBeDefined();
-    expect(stats.hosted!.appendCalls).toBe(waves);
-    expect(stats.hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * (2 + waves));
+    // The build row: one more create and append, after the chunks.
+    expect(stats.hosted!.appendCalls).toBe(waves + 1);
+    expect(stats.hosted!.writeTokens).toBeCloseTo(WRITE_TOKENS_PER_CALL * (4 + waves));
+    expect(platform.allOps().slice(-2)).toEqual(["create_table", "append"]);
+    expect(platform.build()).toHaveLength(1);
     expect(stats.hosted!.loadWallMs).toBeGreaterThanOrEqual(0);
 
     // Two manifests: the local one describes the local index (engine default
@@ -434,7 +541,7 @@ describe("a build with a platform database (client vectors)", () => {
     const stats = await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
     expect(stats.chunks).toBe(0);
     expect(stats.vectors).toBe("none"); // local; only the platform's copy embeds
-    expect(stats.hosted!.appendCalls).toBe(0);
+    expect(stats.hosted!.appendCalls).toBe(1); // the build row's
     expect(localRowCount(db)).toBe(0);
     const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
     expect(created.schema[created.schema.length - 1]).toEqual({ name: "embedding", type: "vector", dim: DIM });
@@ -459,7 +566,7 @@ describe("a build with a platform database (client vectors)", () => {
     expect(platform.calls).toHaveLength(0); // the sync made no platform call either
     const final = await run.completion;
     expect(final.vectors).toBe("none"); // local; the platform manifest below is the one that goes "ready"
-    expect(final.hosted!.appendCalls).toBe(1);
+    expect(final.hosted!.appendCalls).toBe(2); // one wave, and the build row
     expect(readPlatformManifest(dir)!.vectors).toBe("ready");
   });
 
@@ -505,14 +612,14 @@ describe("a build with a platform database (the platform embeds)", () => {
     expect(stats.embedMs).toBeGreaterThanOrEqual(0);
 
     const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
-    expect(created.schema).toEqual([...TEXT_COLUMNS, { name: "embedding", type: "embedding", source: ["content"] }]);
+    expect(created.schema).toEqual([...CHUNK_COLUMNS, { name: "embedding", type: "embedding", source: ["content"] }]);
     // The platform indexes an embedding column by itself; a vector entry for
     // it would be a 400.
     expect(created.indexes).toEqual({ fts: [{ column: "content", analyzer: "ascii_lower" }] });
 
     // A build's chunks go in one load job from this machine's disk, appended to
     // the table just created (which keeps its columns and indexes); no append.
-    expect(platform.calls.filter((c) => c.op === "append")).toHaveLength(0);
+    expect(chunkAppends(platform.calls)).toHaveLength(0);
     const ops = platform.ops();
     expect(ops.indexOf("create_table")).toBeLessThan(ops.indexOf("storage"));
     expect(platform.loads).toHaveLength(1);
@@ -520,10 +627,10 @@ describe("a build with a platform database (the platform embeds)", () => {
     const data = platform.uploaded().trim().split("\n").map((l) => JSON.parse(l) as Row);
     expect(data).toHaveLength(stats.chunks);
     for (const row of data) {
-      expect(Object.keys(row).sort()).toEqual([...TEXT_FIELDS].sort());
+      expect(Object.keys(row).sort()).toEqual([...CHUNK_FIELDS].sort());
       expect(row).not.toHaveProperty("embedding");
     }
-    expect(stats.hosted!.appendCalls).toBe(0);
+    expect(stats.hosted!.appendCalls).toBe(1); // the build row's
 
     // The local manifest never records an embedder any more - only the
     // platform's, since only the platform's copy ever gets vectors.
@@ -571,11 +678,11 @@ describe("a build with a platform database (keyword only)", () => {
     const stats = await indexRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedProvider: "local" });
     expect(stats.vectors).toBe("none");
     const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
-    expect(created.schema).toEqual(TEXT_COLUMNS);
+    expect(created.schema).toEqual(CHUNK_COLUMNS);
     expect(created.indexes).toEqual({ fts: [{ column: "content", analyzer: "ascii_lower" }] });
-    const append = platform.calls.find((c) => c.op === "append")!;
+    const append = chunkAppends(platform.calls)[0];
     expect(append.headers["content-type"]).toBe("application/vnd.apache.arrow.stream");
-    expect(append.ipc!.schema.fields.map((f) => f.name)).toEqual(TEXT_FIELDS);
+    expect(append.ipc!.schema.fields.map((f) => f.name)).toEqual(CHUNK_FIELDS);
     expect(readManifest(dir)!.vectors).toBe("none");
     const remote = readPlatformManifest(dir)!;
     expect(remote.vectors).toBe("none");
@@ -599,7 +706,7 @@ describe("failures during a build", () => {
     expect(stats.hostedError).toBeUndefined();
     expect(localRowCount(db)).toBe(3);
     const created = createBody(platform.calls.find((c) => c.op === "create_table")!);
-    expect(created.schema).toEqual(TEXT_COLUMNS);
+    expect(created.schema).toEqual(CHUNK_COLUMNS);
     expect(indexDirFiles(dir).filter((f) => f.startsWith("spill."))).toEqual([]);
   });
 
@@ -660,7 +767,7 @@ describe("a sync with a platform database", () => {
     expect(outcome.filesChanged).toBe(1);
     expect(outcome.filesDeleted).toBe(1);
 
-    const ops = platform.calls.slice(beforeCalls).map((c) => c.op);
+    const ops = chunkOps(platform.calls.slice(beforeCalls));
     expect(ops).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
     // The stale rows of the changed, added and deleted paths go in one
     // predicate (a re-run of an interrupted sync stays idempotent).
@@ -671,7 +778,7 @@ describe("a sync with a platform database", () => {
     // Two rows were live for those paths locally (added.txt had none).
     expect(outcome.chunksRemoved).toBe(2);
     // The fresh chunks ride one IPC wave, embedded once, at the table's width.
-    const append = platform.calls.slice(beforeCalls).find((c) => c.op === "append")!;
+    const append = chunkAppends(platform.calls.slice(beforeCalls))[0];
     expect(append.headers["content-type"]).toBe("application/vnd.apache.arrow.stream");
     expect(append.ipc!.numRows).toBe(outcome.chunksAdded);
     expect(outcome.chunksAdded).toBe(2);
@@ -696,13 +803,14 @@ describe("a sync with a platform database", () => {
     expect(remote.origin).toBe("hosted");
   });
 
-  it("no-ops on an unchanged tree with one readiness round trip and no write", async () => {
+  it("no-ops on an unchanged tree with reads only: the listing, the build row and what the table holds", async () => {
     const platform = fakePlatform();
     await build(platform);
     const beforeCalls = platform.calls.length;
     const outcome = await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" });
     expect(outcome.action).toBe("noop");
-    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables"]);
+    expect(chunkOps(platform.calls.slice(beforeCalls))).toEqual(["list_tables"]);
+    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables", "query_sql", "query_sql", "query_sql"]);
   });
 
   it("asks for a build when this machine has no record of the platform table", async () => {
@@ -755,7 +863,7 @@ describe("a sync with a platform database", () => {
     // ever needs a client-side embed: not for the local table (never has
     // vectors), and not for the platform's (its own model fills the column).
     expect(phases).not.toContain("embed");
-    const append = platform.calls.slice(beforeCalls).find((c) => c.op === "append")!;
+    const append = chunkAppends(platform.calls.slice(beforeCalls))[0];
     expect(append.headers["content-type"]).toBe("application/json");
     const { data } = append.json as { data: Row[] };
     expect(data).toHaveLength(1);
@@ -793,10 +901,11 @@ describe("a sync with a platform database", () => {
     writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
 
     // The same database, answering 500 to the append this time.
-    const failing = fakePlatform([TABLE], "append");
+    platform.failWith("append");
     await expect(
-      syncRepo({ root, db, hosted: failing.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" }),
+      syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" }),
     ).rejects.toThrow(/append: server returned 500/);
+    platform.failWith();
     // The local side did apply (the two run together); the record says the
     // touched path is not applied, neither the old fingerprint nor the new.
     expect(localRowCount(db)).toBe(3);
@@ -809,7 +918,7 @@ describe("a sync with a platform database", () => {
     const retry = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })) as SyncResult;
     expect(retry.action).toBe("synced");
     expect(retry.filesChanged).toBe(1);
-    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
+    expect(chunkOps(platform.calls.slice(beforeCalls))).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
     expect(localRowCount(db)).toBe(3);
     expect(localPaths(db)).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
     expect(readFileState(dir)!.files["src/small0.txt"]).not.toEqual(UNAPPLIED);
@@ -820,8 +929,9 @@ describe("a sync with a platform database", () => {
     await build(platform);
     const original = textFile(0, SMALL_LINES, "smallmarker0");
     writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
-    const failing = fakePlatform([TABLE], "append");
-    await expect(syncRepo({ root, db, hosted: failing.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/500/);
+    platform.failWith("append");
+    await expect(syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/500/);
+    platform.failWith();
     // The local table now holds the changed rows; the platform holds none
     // for the path. Reverting the file to its original bytes would read as
     // "unchanged" against the old fingerprint - the unapplied mark prevents
@@ -852,7 +962,7 @@ describe("a sync with a platform database", () => {
     await expect(syncRepo({ root, db: broken, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/engine down/);
     // The platform apply ran to the end (no rejection left dangling) and the
     // path is marked for the next sync, which re-applies it to both.
-    expect(platform.calls.slice(beforeCalls).map((c) => c.op)).toEqual(["list_tables", "delete", "append"]);
+    expect(chunkOps(platform.calls.slice(beforeCalls))).toEqual(["list_tables", "delete", "append"]);
     expect(readFileState(dir)!.files["src/small0.txt"]).toEqual(UNAPPLIED);
     const retry = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })) as SyncResult;
     expect(retry.action).toBe("synced");
@@ -864,9 +974,11 @@ describe("a sync with a platform database", () => {
     const platform = fakePlatform();
     await build(platform);
     writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
-    const failing = fakePlatform([TABLE], "query_sql");
-    await expect(syncRepo({ root, db, hosted: failing.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/query_sql: server returned 500/);
-    expect(failing.ops()).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
+    const beforeFail = platform.calls.length;
+    platform.failWith("query_sql");
+    await expect(syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })).rejects.toThrow(/query_sql: server returned 500/);
+    platform.failWith();
+    expect(chunkOps(platform.calls.slice(beforeFail))).toEqual(["list_tables", "delete", "append", "query_sql", "query_sql"]);
     expect(readFileState(dir)!.files["src/small0.txt"]).toEqual(UNAPPLIED);
     const retry = (await syncRepo({ root, db, hosted: platform.db(), indexDirPath: dir, embedder: fakeEmbedder, embedProvider: "local" })) as SyncResult;
     expect(retry.action).toBe("synced");
@@ -936,5 +1048,200 @@ describe("a sync without a platform database", () => {
     expect(localRowCount(db)).toBe(3);
     const manifest: Manifest = readManifest(dir)!;
     expect(manifest.chunks).toBe(3);
+  });
+});
+
+// --- what the platform table holds ------------------------------------------------------
+
+describe("a build or sync against what the platform table holds", () => {
+  /** Another machine's index of the same tree: its own index directory and engine catalog. */
+  let other: string;
+  beforeEach(() => {
+    other = mkdtempSync(join(tmpdir(), "cx-other-index-"));
+  });
+  afterEach(() => {
+    rmSync(other, { recursive: true, force: true });
+  });
+  const elsewhere = () => ({ indexDir: join(other, ".infino"), conn: connect(join(other, ".infino")) });
+  const opts = (platform: ReturnType<typeof fakePlatform>, at: { indexDir: string; conn: Connection } = { indexDir: dir, conn: db }): IndexOptions => ({
+    root,
+    db: at.conn,
+    hosted: platform.db(),
+    indexDirPath: at.indexDir,
+    embedProvider: "platform",
+  });
+  const platformPaths = (platform: ReturnType<typeof fakePlatform>): string[] => [...new Set(platform.rows().map((r) => String(r.path)))].sort();
+  const rowsOf = (platform: ReturnType<typeof fakePlatform>, path: string) => platform.rows().filter((r) => r.path === path);
+
+  it("every row carries its file's hash, its file's chunk count and the build's write", async () => {
+    writeBigFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    const state = readFileState(dir)!;
+    const writes = new Set(platform.rows().map((r) => r.write_id));
+    expect(writes.size).toBe(1);
+    for (const row of platform.rows()) {
+      expect(row.file_hash).toBe(state.files[String(row.path)].hash);
+      expect(row.file_chunks).toBe(CHUNKS_PER_BIG_FILE);
+    }
+    expect(JSON.parse(String(platform.build()[0].manifest))).toMatchObject({ table: TABLE, origin: "hosted", vectors: "ready" });
+  });
+
+  it("a build on a machine with no index of its own applies only the paths that differ from the table", async () => {
+    writeSmallFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    writeFileSync(join(root, "src", "small1.txt"), textFile(1, SMALL_LINES, "changedmarker"));
+    writeFileSync(join(root, "src", "small3.txt"), textFile(3, SMALL_LINES, "addedmarker"));
+    rmSync(join(root, "src", "small2.txt"));
+    const before = platform.calls.length;
+    const b = elsewhere();
+    const stats = await indexRepo(opts(platform, b));
+    expect(stats.hostedError).toBeUndefined();
+    const ops = chunkOps(platform.calls.slice(before));
+    expect(ops).not.toContain("drop_table");
+    expect(ops).not.toContain("create_table");
+    expect(ops).toContain("delete");
+    // small1 changed, small3 came, small2 went: three files, two chunks.
+    expect(stats.hosted!.diffApplied).toEqual({ files: 3, chunks: 2 });
+    expect(platformPaths(platform)).toEqual(["src/small0.txt", "src/small1.txt", "src/small3.txt"]);
+    const state = readFileState(b.indexDir)!;
+    for (const path of ["src/small1.txt", "src/small3.txt"]) {
+      expect(rowsOf(platform, path).map((r) => r.file_hash)).toEqual([state.files[path].hash]);
+    }
+    const remote = readPlatformManifest(b.indexDir)!;
+    expect(remote.vectors).toBe("ready");
+    expect(remote.chunks).toBe(3);
+    expect(remote.files).toBe(3);
+  });
+
+  it("a build elsewhere of an unchanged tree only reads, and a sync there after it has nothing to do", async () => {
+    writeSmallFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    const before = platform.calls.length;
+    const b = elsewhere();
+    const stats = await indexRepo(opts(platform, b));
+    expect(stats.hosted!.diffApplied).toEqual({ files: 0, chunks: 0 });
+    expect(platform.calls.slice(before).every((c) => ["list_tables", "query_sql"].includes(c.op))).toBe(true);
+    const synced = await syncRepo(opts(platform, b));
+    expect(synced.action).toBe("noop");
+  });
+
+  it("cx index --full reloads the table even when it fits", async () => {
+    writeSmallFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    const before = platform.calls.length;
+    const b = elsewhere();
+    const stats = await indexRepo({ ...opts(platform, b), reloadPlatform: true });
+    expect(stats.hosted!.diffApplied).toBeUndefined();
+    expect(platform.calls.slice(before).filter((c) => c.op === "drop_table").map(tableOf)).toEqual([BUILD_TABLE, TABLE]);
+    expect(chunkOps(platform.calls.slice(before))).toContain("create_table");
+    expect(platform.build()).toHaveLength(1);
+  });
+
+  it("a build that asks for another analyzer than the table's reloads it", async () => {
+    writeSmallFixture(root);
+    const platform = fakePlatform();
+    await indexRepo({ ...opts(platform), analyzer: "standard" });
+    const b = elsewhere();
+    const stats = await indexRepo({ ...opts(platform, b), analyzer: "ascii_lower" });
+    expect(stats.hosted!.diffApplied).toBeUndefined();
+    const created = platform.calls.filter((c) => c.op === "create_table" && tableOf(c) === TABLE).map(createBody);
+    expect(created.at(-1)!.indexes).toMatchObject({ fts: [{ column: "content", analyzer: "ascii_lower" }] });
+  });
+
+  it("a table loaded before rows carried per-file columns is not synced over, and a build reloads it", async () => {
+    writeSmallFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    platform.olderTable();
+    const synced = await syncRepo(opts(platform));
+    expect(synced.action).toBe("rebuild-required");
+    expect((synced as { reason: string }).reason).toMatch(/per-file columns/);
+    const stats = await indexRepo(opts(platform, elsewhere()));
+    expect(stats.hosted!.diffApplied).toBeUndefined();
+    expect(platform.rows().every((r) => typeof r.file_hash === "string")).toBe(true);
+  });
+
+  it("a table with no build row is not synced over: its load stopped, or is under way", async () => {
+    writeSmallFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    platform.forgetBuild();
+    const before = platform.calls.length;
+    const synced = await syncRepo(opts(platform));
+    expect(synced.action).toBe("rebuild-required");
+    expect((synced as { reason: string }).reason).toMatch(/no build row/);
+    expect(platform.calls.slice(before).map((c) => c.op)).toEqual(["list_tables"]);
+  });
+
+  it("a path two runs wrote at once is re-applied by the next sync, though no file changed", async () => {
+    writeSmallFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    platform.rows().push(...rowsOf(platform, "src/small0.txt").map((r) => ({ ...r, write_id: "another-run" })));
+    const synced = (await syncRepo(opts(platform))) as SyncResult;
+    expect(synced.action).toBe("synced");
+    expect(synced.filesAdded + synced.filesChanged).toBe(1);
+    const rows = rowsOf(platform, "src/small0.txt");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].write_id).not.toBe("another-run");
+    expect((await syncRepo(opts(platform))).action).toBe("noop");
+  });
+
+  it("a file a stopped run left part of is re-applied whole by the next sync", async () => {
+    writeBigFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    const kept = platform.rows().filter((r) => !(r.path === "docs/big0.txt" && Number(r.start_line) > 1000));
+    platform.rows().splice(0, platform.rows().length, ...kept);
+    expect(rowsOf(platform, "docs/big0.txt").length).toBeLessThan(CHUNKS_PER_BIG_FILE);
+    const synced = (await syncRepo(opts(platform))) as SyncResult;
+    expect(synced.action).toBe("synced");
+    expect(synced.chunksAdded).toBe(CHUNKS_PER_BIG_FILE);
+    expect(rowsOf(platform, "docs/big0.txt")).toHaveLength(CHUNKS_PER_BIG_FILE);
+    expect(localRowCount(db)).toBe(BIG_FILES * CHUNKS_PER_BIG_FILE);
+  });
+
+  it("rows the platform lost, and rows that carry no file hash, are re-applied by the next sync", async () => {
+    writeSmallFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    const kept = platform.rows().filter((r) => r.path !== "src/small1.txt");
+    platform.rows().splice(0, platform.rows().length, ...kept);
+    for (const r of rowsOf(platform, "src/small2.txt")) r.file_hash = null;
+    const synced = (await syncRepo(opts(platform))) as SyncResult;
+    expect(synced.action).toBe("synced");
+    expect(synced.filesAdded + synced.filesChanged).toBe(2);
+    expect(platformPaths(platform)).toEqual(["src/small0.txt", "src/small1.txt", "src/small2.txt"]);
+    expect(platform.rows().every((r) => typeof r.file_hash === "string")).toBe(true);
+    expect(localRowCount(db)).toBe(3);
+  });
+
+  it("a duplicated content whose carrier a stopped sync marked is re-applied under the copy that carries it now", async () => {
+    // a.txt and z.txt hold X; a.txt (shallowest) carries it.
+    mkdirSync(join(root, "deep"), { recursive: true });
+    const x = textFile(7, SMALL_LINES, "duplicatedmarker");
+    writeFileSync(join(root, "a.txt"), x);
+    writeFileSync(join(root, "deep", "z.txt"), x);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    expect(platformPaths(platform)).toEqual(["a.txt"]);
+    // a.txt changes to Y and the sync's append fails: a.txt's X rows are gone,
+    // and this machine marks it unapplied.
+    writeFileSync(join(root, "a.txt"), textFile(8, SMALL_LINES, "changedmarker"));
+    const failing = fakePlatform([TABLE, BUILD_TABLE], "append");
+    // The failing fake starts empty: give it the table as the build left it.
+    failing.rows().push(...platform.rows());
+    failing.build().push(...platform.build());
+    await expect(syncRepo(opts(failing))).rejects.toThrow();
+    // The next sync, against the table the failed one left: X must live on under deep/z.txt.
+    failing.failWith();
+    const synced = (await syncRepo(opts(failing))) as SyncResult;
+    expect(synced.action).toBe("synced");
+    expect(platformPaths(failing)).toEqual(["a.txt", "deep/z.txt"]);
+    expect(rowsOf(failing, "deep/z.txt")[0].file_hash).toBe(readFileState(dir)!.files["deep/z.txt"].hash);
   });
 });

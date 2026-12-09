@@ -72,7 +72,8 @@ describe("the MCP server and a platform load that stopped before it finished", (
         const path = join(indexDir, "platform.json");
         const before = { ...(JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>), vectors: "building", indexedAt: "2026-01-01T00:00:00.000Z" };
         writeFileSync(path, JSON.stringify(before));
-        const creates = p.sent.filter((s) => s.op === "create_table").length;
+        // The chunks table's creates only: a build also creates the platform's record of it.
+        const creates = p.sent.filter((s) => s.op === "create_table" && s.body?.table_name === TABLE).length;
         await find(); // the query's auto-sync finds the marker under the lock
         await until(() => readPlatformManifest(indexDir)?.indexedAt !== before.indexedAt && !existsSync(lockPath(indexDir)));
         expect(readPlatformManifest(indexDir)?.vectors).not.toBe("building");
