@@ -448,29 +448,6 @@ describe("an ask whose statement matched more rows than the loop returned", () =
   });
 });
 
-describe("an account without the agent routes", () => {
-  let s: Started;
-  beforeAll(async () => {
-    s = await start(
-      scriptPlatform({
-        list_tables: () => [200, [TABLE]],
-        table_card: () => [404, { error: `no lean card for table ${TABLE}` }],
-        account: () => [200, { agent_apis: false }],
-      }),
-      "cx-chunks-noagent-",
-    );
-  });
-  afterAll(async () => {
-    await stop(s);
-  });
-
-  it("offers no ask: the platform refuses sub_agent to such an account", async () => {
-    const names = (await s.client.listTools()).tools.map((t) => t.name);
-    expect(names).not.toContain("ask");
-    expect(names).toContain("search");
-  });
-});
-
 /** The platform with its routes as tools: a card computed for the table, the
  * check and the citation pass answering. */
 const CARD = { schema: [{ name: "path", index: "key" }, { name: "content", index: "fts" }], rows: 12, samples: [] };

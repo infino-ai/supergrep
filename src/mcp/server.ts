@@ -3540,9 +3540,9 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
   // What every shape's surface is built with beyond the shape: whether
   // describe_columns is offered.
   // ask: over a code index the platform has described, with an account.
-  // The platform serves sub_agent only to an account with its agent routes
-  // (`agentApis`), and answers every other account 403.
-  const askOffered = platformTools && agentApis && !local && !rows && mode.kind !== "unresolved" && !logIndex;
+  // Not gated on `agentApis`: every account has the platform's agent routes,
+  // so sub_agent is open to any account.
+  const askOffered = platformTools && !local && !rows && mode.kind !== "unresolved" && !logIndex;
   const surfaceOptions: SurfaceOptions = { describeColumns: describeColumnsOffered, ask: askOffered };
 
   const server = new McpServer(
