@@ -3869,7 +3869,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
             `${PREFER_SEVERAL_ASKS} ${TARGETED_ASKS} ` +
             "A mechanism that spans files is one ask per part: follow up from the rows they return. " +
             "A question over a large codebase splits the same way: one ask per " +
-            "section with `under` naming its subtree (best effort: check the paths that come back), all issued together. If an ask did not bring back what " +
+            "section with `under` naming its subtree (best effort: check the paths that come back). If an ask did not bring back what " +
             "you wanted, rephrase it - more specific, or broader - and ask again; a second ask is cheaper than " +
             "reading files yourself. Every line holding one exact string is find's. Answer from the rows and " +
             "cite path:line.",

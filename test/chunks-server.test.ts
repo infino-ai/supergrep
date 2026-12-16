@@ -113,6 +113,7 @@ async function expectChunksText(s: Started): Promise<void> {
   // A harness may serialize calls to one MCP server, so the text promises no
   // parallel execution.
   expect(byName.get("ask")).not.toContain("they run at the same time");
+  expect(byName.get("ask")).not.toContain("all issued together");
   expect(byName.has("answer")).toBe(false);
   // No explore: the tool that had the platform write the answer is gone (see
   // the note on `retrieve` in src/mcp/server.ts), and a line in the
