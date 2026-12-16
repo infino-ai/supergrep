@@ -460,6 +460,19 @@ describe("completeTruncated", () => {
     expect(asked).toEqual([]);
   });
 
+  it("reads the rest when the statement matched exactly COMPLETE_ROWS_CAP rows", async () => {
+    const all = Array.from({ length: COMPLETE_ROWS_CAP }, (_, i) => chunkRow(i));
+    const { asked, read } = reader(all);
+    const result = await completeTruncated(read, cutResult(10, COMPLETE_ROWS_CAP));
+    expect(asked).toEqual([CUT_STATEMENT]);
+    expect(result.hits).toHaveLength(COMPLETE_ROWS_CAP);
+    expect(result.hits[10].path).toBe("src/f10.ts");
+    expect(result.hits[10].content.length).toBeLessThanOrEqual(REST_CONTENT_CHARS);
+    expect(result.coverage).toMatchObject({ rowsTotal: COMPLETE_ROWS_CAP, rowsReturned: COMPLETE_ROWS_CAP, truncated: false });
+    expect(result.completed).toContain(`the platform returned the first 10 of ${COMPLETE_ROWS_CAP} rows`);
+    expect(result).not.toHaveProperty("more");
+  });
+
   it("hands over the statement instead, reading nothing, when the rows are more than a result is completed to", async () => {
     const { asked, read } = reader([]);
     const result = await completeTruncated(read, cutResult(10, COMPLETE_ROWS_CAP + 1));
