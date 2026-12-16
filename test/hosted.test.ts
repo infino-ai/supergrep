@@ -1021,6 +1021,43 @@ describe("a call's budget across capacity retries, and the caller's cancellation
     expect(attempts).toHaveLength(2);
   });
 
+  it("maps an abort during the body read to CANCELLED, without retrying", async () => {
+    let bodyStarted!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      bodyStarted = resolve;
+    });
+    let attempts = 0;
+    const impl: typeof fetch = (_input, init) => {
+      attempts++;
+      const signal = init?.signal;
+      return Promise.resolve({
+        ok: false,
+        status: 429,
+        headers: new Headers({ "retry-after": "5" }),
+        text: () => {
+          bodyStarted();
+          return new Promise<string>((_resolve, reject) => {
+            const abort = () => reject(signal?.reason);
+            if (signal?.aborted) abort();
+            else signal?.addEventListener("abort", abort, { once: true });
+          });
+        },
+      }) as unknown as Response;
+    };
+    const db = new HostedDb({ ...target, apiKey: "test" }, { fetch: impl, timeoutMs: 60_000 });
+    const controller = new AbortController();
+    const pending = db.subAgent({ question: "q", max_wall_secs: 30 }, controller.signal).catch((e: unknown) => e);
+    await reading;
+    const t0 = Date.now();
+    controller.abort();
+    const err = await pending;
+    expect(err).toBeInstanceOf(HostedError);
+    expect((err as Error).message).toMatch(/cancelled by the caller/);
+    expect((err as Error).cause).toBe(controller.signal.reason);
+    expect(attempts).toBe(1);
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
   it("does not wait out Retry-After when the caller aborts during the body read", async () => {
     let bodyStarted!: () => void;
     const reading = new Promise<void>((resolve) => {

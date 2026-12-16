@@ -1298,6 +1298,7 @@ export class HostedDb {
       const timeout = AbortSignal.timeout(attemptMs);
       const t0 = performance.now();
       let response: Response;
+      let text: string;
       try {
         response = await this.fetchImpl(url, {
           method: spec.method,
@@ -1307,6 +1308,9 @@ export class HostedDb {
           ...(spec.body !== undefined ? { body: spec.body as BodyInit } : {}),
           signal: spec.signal ? AbortSignal.any([timeout, spec.signal]) : timeout,
         });
+        // A real fetch rejects this read with the signal's reason when the
+        // caller aborts while the body is still arriving.
+        text = await response.text();
       } catch (err) {
         const rttMs = performance.now() - t0;
         this.record({ op: spec.op, status: 0, rttMs, retries });
@@ -1320,7 +1324,6 @@ export class HostedDb {
           { cause: err, pastDeadline },
         );
       }
-      const text = await response.text();
       const rttMs = performance.now() - t0;
       const info: HostedCallInfo = { op: spec.op, status: response.status, rttMs, retries };
       const readTokens = tokensHeader(response.headers, READ_TOKENS_HEADER);
