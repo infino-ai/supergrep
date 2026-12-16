@@ -949,14 +949,10 @@ export const TARGETED_ASKS =
   "Each ask is a targeted question, never your own question passed on: decide first what you need back to answer - " +
   "which rows, which counts, which columns, over which part of the data - and ask for exactly that.";
 
-/** The fan-out as a preference, not a permission. "Spawn several in
- * parallel for independent questions" said the parallel call was allowed;
- * the outer model kept asking one broad question and waiting, or walking
- * the files itself between asks. Several asks in one reply are the cheaper
- * shape on every axis - the wait is the slowest of them, not the sum, and
- * every ask replaces a turn of the outer model's own searching, which
- * re-sends the whole transcript. One sentence, shared by the instructions
- * and the ask tool's own text on both table shapes. */
+/** Several narrow asks in place of one broad question: each part is asked
+ * for the rows it needs, so the caller gets the lines without spending its
+ * own turns on the searches. Shared by the instructions and the ask tool's
+ * text on both table shapes. */
 export const PREFER_SEVERAL_ASKS =
   "Prefer several asks in one reply, one per part of the question, over one broad ask or a chain of " +
   "your own searches. Ask narrow: one named thing, one mechanism, one file's role per ask - a narrow " +
@@ -3855,8 +3851,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
     // repository's index (`POST /v1/sub_agent/{db}`), which runs the searches
     // and statements itself and returns the rows it found - never a summary.
     // Over the code index with an account only: the loop reads the platform
-    // copy. Read-only, so a harness that runs a reply's read-only calls at the
-    // same time runs several asks at once (READ_ONLY).
+    // copy. Read-only: one question per call, with no writes (READ_ONLY).
     if (askOffered) {
       server.registerTool(
         "ask",
@@ -3872,8 +3867,8 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
             "Use it for most questions, before your own sql or search: where is Y handled, how does X work, " +
             "which files do Z, what calls what. " +
             `${PREFER_SEVERAL_ASKS} ${TARGETED_ASKS} ` +
-            "A mechanism that spans files is one ask per part: they run at the same time, and you follow up " +
-            "from the rows they return. A question over a large codebase splits the same way: one ask per " +
+            "A mechanism that spans files is one ask per part: follow up from the rows they return. " +
+            "A question over a large codebase splits the same way: one ask per " +
             "section with `under` naming its subtree (best effort: check the paths that come back), all issued together. If an ask did not bring back what " +
             "you wanted, rephrase it - more specific, or broader - and ask again; a second ask is cheaper than " +
             "reading files yourself. Every line holding one exact string is find's. Answer from the rows and " +
@@ -3934,7 +3929,7 @@ export async function serveMcp(rootPath?: string, serveOptions: ServeOptions = {
             // rest are read with the statement, or the statement is handed over.
             const result = await completeTruncated(
               (statement) =>
-                hosted.querySql(statement).finally(() => {
+                hosted.querySql(statement, extra.signal).finally(() => {
                   completed = hostedTelemetry(ctx);
                 }),
               returned,

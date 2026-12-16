@@ -456,6 +456,12 @@ interface CallSpec {
  * signal after, so a cancelled call starts no retry. */
 const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise((resolve) => {
+    // The abort may have landed while the response body was being read,
+    // before this wait began: an event listener added now would never fire.
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
     const timer = setTimeout(done, ms);
     function done(): void {
       clearTimeout(timer);
@@ -980,9 +986,13 @@ export class HostedDb {
 
   /** `POST /v1/query_sql/{db}` with `{query}`: rows as a JSON array. Used by
    * a sync's recount of the table, and by `sql` when the hosted index is the
-   * one being read (see `hybridSearch`). */
-  async querySql(sql: string): Promise<RowRecord[]> {
-    return this.rows(await this.postJson("query_sql", { query: sql }, true), "query_sql");
+   * one being read (see `hybridSearch`). `signal` abandons the read when the
+   * caller's own request is cancelled. */
+  async querySql(sql: string, signal?: AbortSignal): Promise<RowRecord[]> {
+    return this.rows(
+      await this.postJson("query_sql", { query: sql }, true, undefined, undefined, signal),
+      "query_sql",
+    );
   }
 
   /** `POST /v1/query_sql/{db}` with `{query, validate?, rerank?}`: the rows
@@ -1182,7 +1192,14 @@ export class HostedDb {
   /** A JSON request body. Through jsonify, as every body here: a value the
    * caller took from a platform answer may carry a bigint
    * (`keepBigIntegers`), which JSON.stringify refuses and Number() rounds. */
-  private postJson(op: string, body: RowRecord, acceptJson: boolean, coldStartMs?: number, timeoutMs?: number): Promise<Exchange> {
+  private postJson(
+    op: string,
+    body: RowRecord,
+    acceptJson: boolean,
+    coldStartMs?: number,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<Exchange> {
     return this.call({
       op,
       method: "POST",
@@ -1191,6 +1208,7 @@ export class HostedDb {
       acceptJson,
       timeoutMs: timeoutMs ?? this.timeoutMs,
       ...(coldStartMs !== undefined ? { coldStartMs } : {}),
+      ...(signal ? { signal } : {}),
     });
   }
 

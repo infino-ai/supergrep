@@ -165,6 +165,31 @@ describe("querySql", () => {
     expect(row.score).toBe(0.5);
     expect(row.big_float).toBe(3.3e31);
   });
+
+  it("abandons a read in flight when the caller's signal aborts", async () => {
+    let attempts = 0;
+    let entered!: () => void;
+    const inFlight = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const impl: typeof fetch = (_input, init) => {
+      attempts++;
+      entered();
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        signal?.addEventListener("abort", () => reject(signal.reason as Error), { once: true });
+      });
+    };
+    const db = new HostedDb({ ...target, apiKey: KEY }, { fetch: impl, timeoutMs: 1000 });
+    const controller = new AbortController();
+    const pending = db.querySql("SELECT 1", controller.signal).catch((e: unknown) => e);
+    await inFlight;
+    controller.abort();
+    const err = await pending;
+    expect(err).toBeInstanceOf(HostedError);
+    expect((err as Error).message).toMatch(/cancelled by the caller/);
+    expect(attempts).toBe(1);
+  });
 });
 
 describe("tableCard", () => {
@@ -994,5 +1019,37 @@ describe("a call's budget across capacity retries, and the caller's cancellation
     const err = await db.subAgent({ question: "q", max_wall_secs: 30 }, controller.signal).catch((e: unknown) => e);
     expect((err as Error).message).toMatch(/cancelled by the caller/);
     expect(attempts).toHaveLength(2);
+  });
+
+  it("does not wait out Retry-After when the caller aborts during the body read", async () => {
+    let bodyStarted!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      bodyStarted = resolve;
+    });
+    let finishBody!: (text: string) => void;
+    const body = new Promise<string>((resolve) => {
+      finishBody = resolve;
+    });
+    const impl: typeof fetch = async () =>
+      ({
+        ok: false,
+        status: 429,
+        headers: new Headers({ "retry-after": "5" }),
+        text: () => {
+          bodyStarted();
+          return body;
+        },
+      }) as unknown as Response;
+    const db = new HostedDb({ ...target, apiKey: KEY }, { fetch: impl, timeoutMs: 60_000 });
+    const controller = new AbortController();
+    const pending = db.subAgent({ question: "q", max_wall_secs: 30 }, controller.signal).catch((e: unknown) => e);
+    await reading;
+    controller.abort();
+    const t0 = Date.now();
+    finishBody("no room");
+    const err = await pending;
+    expect(err).toBeInstanceOf(HostedError);
+    expect((err as Error).message).toMatch(/cancelled by the caller/);
+    expect(Date.now() - t0).toBeLessThan(2000);
   });
 });

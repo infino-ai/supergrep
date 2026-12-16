@@ -110,6 +110,9 @@ async function expectChunksText(s: Started): Promise<void> {
   expect(byName.get("read")).toContain("several files in one call");
   // ask: the platform's retrieval loop, several at once; no answer tool.
   expect(byName.get("ask")).toContain(PREFER_SEVERAL_ASKS);
+  // A harness may serialize calls to one MCP server, so the text promises no
+  // parallel execution.
+  expect(byName.get("ask")).not.toContain("they run at the same time");
   expect(byName.has("answer")).toBe(false);
   // No explore: the tool that had the platform write the answer is gone (see
   // the note on `retrieve` in src/mcp/server.ts), and a line in the
@@ -383,6 +386,55 @@ describe("the chunks table with the platform up", () => {
   });
 });
 
+describe("an ask cancelled through the MCP request", () => {
+  it("abandons the platform's loop when the caller cancels", async () => {
+    let entered!: () => void;
+    const inFlight = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let aborted!: () => void;
+    const sawAbort = new Promise<void>((resolve) => {
+      aborted = resolve;
+    });
+    const platform = scriptPlatform({
+      list_tables: () => [200, [TABLE]],
+      table_card: () => [404, { error: `no lean card for table ${TABLE}` }],
+      sub_agent: (_body, request) => {
+        entered();
+        return new Promise<never>((_resolve, reject) => {
+          request.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted();
+              reject(request.signal?.reason as Error);
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+    const s = await start(platform, "cx-chunks-cancel-");
+    try {
+      const controller = new AbortController();
+      const pending = s.client.callTool(
+        { name: "ask", arguments: { question: "where is f defined?" } },
+        undefined,
+        { signal: controller.signal },
+      );
+      await inFlight;
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+      const abortedInTime = await Promise.race([
+        sawAbort.then(() => true),
+        new Promise<false>((resolve) => setTimeout(() => resolve(false), 1000)),
+      ]);
+      expect(abortedInTime).toBe(true);
+    } finally {
+      await stop(s);
+    }
+  });
+});
+
 /** The read tokens the platform meters on the statement run again to read
  * past the loop's first k. */
 const REST_READ_TOKENS = "1.250";
@@ -445,6 +497,66 @@ describe("an ask whose statement matched more rows than the loop returned", () =
     expect(r.ops).not.toContain("query_sql");
     expect((r.value as { more?: string }).more).toContain(MANY_MORE);
     expect(lastAsk()?.platform?.readTokens).toBeCloseTo(Number(ASK_READ_TOKENS), 5);
+  });
+});
+
+describe("an ask cancelled while its completion read is in flight", () => {
+  it("passes the MCP request's signal to the completion read", async () => {
+    let entered!: () => void;
+    const inFlight = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let aborted!: () => void;
+    const sawAbort = new Promise<void>((resolve) => {
+      aborted = resolve;
+    });
+    const platform = scriptPlatform({
+      list_tables: () => [200, [TABLE]],
+      table_card: () => [404, { error: `no lean card for table ${TABLE}` }],
+      sub_agent: () => [
+        200,
+        {
+          facts: [{ table: TABLE, row: { path: "src/0.ts", start_line: 1, end_line: 3, content: "fn f() {}" } }],
+          statement: FEW_MORE,
+          coverage: { rows_total: 3, rows_returned: 1, truncated: true },
+          terminate: "answered",
+          inference_tokens: 100,
+        },
+        ASK_READ_TOKENS,
+      ],
+      query_sql: (_body, request) => {
+        entered();
+        return new Promise<never>((_resolve, reject) => {
+          request.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted();
+              reject(request.signal?.reason as Error);
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+    const s = await start(platform, "cx-chunks-cancel-read-");
+    try {
+      const controller = new AbortController();
+      const pending = s.client.callTool(
+        { name: "ask", arguments: { question: "which files define f?" } },
+        undefined,
+        { signal: controller.signal },
+      );
+      await inFlight;
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+      const abortedInTime = await Promise.race([
+        sawAbort.then(() => true),
+        new Promise<false>((resolve) => setTimeout(() => resolve(false), 1000)),
+      ]);
+      expect(abortedInTime).toBe(true);
+    } finally {
+      await stop(s);
+    }
   });
 });
 
