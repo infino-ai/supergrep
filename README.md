@@ -8,6 +8,20 @@
 
 # SuperGrep
 
+> [!WARNING]
+> **SuperGrep is deprecated.** Code search now lives in the [Infino MCP server](https://github.com/infino-ai/infino-mcp), `@infino-ai/mcp-server`, from version 0.26.0. This package gets no new features, and this is its last release. An index SuperGrep built in `.infino/` is read by the Infino MCP server as it is, with no rebuild.
+>
+> | With SuperGrep | With the Infino MCP server |
+> | --- | --- |
+> | `npx -y @infino-ai/code-context mcp` | `npx -y @infino-ai/mcp-server`, with `INFINO_MCP_CODE_ROOT` set to the repository's root |
+> | `cx index`, `cx status`, `cx chunk` | `infino-mcp index`, `infino-mcp status`, `infino-mcp chunk` |
+> | The `find`, `read` and `sql` tools | `infino_code_find`, `infino_code_read`, `infino_code_sql` |
+> | The `search` tool, over a table in Infino Cloud | `infino_code_search`, once `INFINO_MCP_CODE_DATABASE` names a database of your account |
+> | `tables`, `hydrate` and the other data tools | The server's own `infino_*` tools |
+> | The Claude Code plugin | `/plugin marketplace add infino-ai/infino-mcp`, `/plugin install infino@infino-ai`, then turn on **Code search** in its settings |
+>
+> Not carried over: the `cx find`, `cx search` and `cx sql` commands, `cx usage` and `cx savings`, `cx install`, and the server over HTTP. The Infino MCP server's [README](https://github.com/infino-ai/infino-mcp#code-index) has every setting.
+
 **Retrieval + inference offload for AI coding agents.** Help your agents find answers faster and at lower cost, while keeping the same answer quality. 
 
 Supergrep uses Infino for retrieval, which tightly integrates small language models with indexes for scalable agent retrieval on object storage. 
