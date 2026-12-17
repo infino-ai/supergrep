@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { scriptPlatform } from "./mcp-harness.js";
+import { chunkRows, scriptPlatform } from "./mcp-harness.js";
 
 delete process.env.CX_TABLE; // the default: the chunks table this client builds
 process.env.CX_NO_EMBED = "1"; // a keyword-only platform table: no embedder to load
@@ -30,13 +30,16 @@ const { lockPath } = await import("../src/core/index-lock.js");
  * build and a sync's recount. */
 function platform() {
   const live = new Set<string>();
-  return scriptPlatform({
+  const scripted = scriptPlatform({
     list_tables: () => [200, [...live]],
     drop_table: (body) => (live.delete(String(body?.table_name)), [200, {}]),
     create_table: (body) => (live.add(String(body?.table_name)), [200, {}]),
     append: () => [200, {}],
-    query_sql: () => [200, [{ n: 1, f: 1 }]],
+    // What the chunks table holds per path, from the rows appended to it.
+    query_sql: (body) => [200, String(body?.query).includes("GROUP BY path") ? chunks.files() : [{ n: 1, f: chunks.paths() }]],
   });
+  const chunks = chunkRows("chunks", scripted);
+  return chunks;
 }
 
 beforeAll(() => {
@@ -72,7 +75,8 @@ describe("the MCP server and a platform load that stopped before it finished", (
         const path = join(indexDir, "platform.json");
         const before = { ...(JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>), vectors: "building", indexedAt: "2026-01-01T00:00:00.000Z" };
         writeFileSync(path, JSON.stringify(before));
-        const creates = p.sent.filter((s) => s.op === "create_table").length;
+        // The chunks table's creates only: a build also creates the platform's record of it.
+        const creates = p.sent.filter((s) => s.op === "create_table" && s.body?.table_name === TABLE).length;
         await find(); // the query's auto-sync finds the marker under the lock
         await until(() => readPlatformManifest(indexDir)?.indexedAt !== before.indexedAt && !existsSync(lockPath(indexDir)));
         expect(readPlatformManifest(indexDir)?.vectors).not.toBe("building");
