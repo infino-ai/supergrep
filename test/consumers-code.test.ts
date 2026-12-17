@@ -59,7 +59,7 @@ describe("SuperGrep, with an account: the code index, the account's data, the ch
     configureHosted(null);
   });
 
-  const CODE = ["find", "join_keys", "read", "search", "sql"];
+  const CODE = ["ask", "find", "join_keys", "read", "search", "sql"];
   const HYDRATE = ["hydrate", "hydrate_cancel", "hydrate_status"];
 
   it("offers code search, the account's data and the platform's checks", async () => {

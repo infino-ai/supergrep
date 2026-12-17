@@ -145,7 +145,7 @@ describe("the account's data through the server started for a repository", () =>
     const { tools } = await s.client.listTools();
     const byName = new Map(tools.map((t) => [t.name, t]));
     for (const name of ["tables", "hydrate", "hydrate_status", "hydrate_cancel"]) expect(byName.has(name), name).toBe(true);
-    expect(byName.has("ask")).toBe(false);
+    expect(byName.has("ask")).toBe(true);
     for (const name of ["sql", "search", "find", "join_keys"]) {
       const schema = byName.get(name)?.inputSchema as { properties?: Record<string, unknown> };
       expect(Object.keys(schema.properties ?? {}), name).toContain("database");
