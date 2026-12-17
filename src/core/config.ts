@@ -582,6 +582,12 @@ export const EMBED_MAX_CHARS = Number(process.env.CX_EMBED_MAX_CHARS ?? 8000);
  * CLI `-k`) and via CX_SEARCH_K for config/CI-level defaults. */
 export const DEFAULT_SEARCH_K = Number(process.env.CX_SEARCH_K ?? 10);
 
+/** Turns the platform's retrieval loop may take for one `ask`. */
+export const DEFAULT_SUBAGENT_MAX_TURNS = 4;
+
+/** Wall clock for one `ask`, in seconds. */
+export const DEFAULT_SUBAGENT_MAX_WALL_SECS = 120;
+
 /** Hard cap on matching lines in one `find` result. At roughly fifty tokens
  * per returned line (path, line number, text) this is about 25k tokens: a
  * large tool result, but one a session survives, where an unbounded find of
