@@ -12,6 +12,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as arrow from "apache-arrow";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 // A type alone: erased at load, so it reads no environment.
@@ -80,6 +81,49 @@ async function bodyBytes(body: BodyInit | null | undefined): Promise<number> {
     return n;
   }
   return 0;
+}
+
+/** A scripted platform's chunks table as a build or sync writes it: the rows
+ * its appends carry (Arrow IPC or the JSON envelope), emptied when the table
+ * is dropped or created. `fetch` wraps the scripted platform's to keep them;
+ * `files` answers the per-path read a build or sync takes (a statement with
+ * `GROUP BY path`), and reads back after it writes, as the platform would. */
+export function chunkRows(table: string, platform: Platform) {
+  let rows: Array<Record<string, unknown>> = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const op = url.pathname.split("/v1/")[1]?.split("/")[0];
+    const body = init?.body;
+    const named = typeof body === "string" ? (JSON.parse(body) as { table_name?: string }).table_name : undefined;
+    if ((op === "drop_table" || op === "create_table") && named === table) rows = [];
+    if (op === "append" && url.searchParams.get("table") === table) {
+      const appended =
+        body instanceof Uint8Array
+          ? arrow.tableFromIPC(body).toArray().map((r) => (r as { toJSON(): Record<string, unknown> }).toJSON())
+          : (JSON.parse(String(body)) as { data: Array<Record<string, unknown>> }).data;
+      rows.push(...appended);
+    }
+    return platform.fetch(input, init);
+  };
+  const files = () => {
+    const byPath = new Map<string, Array<Record<string, unknown>>>();
+    for (const r of rows) byPath.set(String(r.path), [...(byPath.get(String(r.path)) ?? []), r]);
+    return [...byPath].map(([path, held]) => {
+      const hashes = held.map((r) => r.file_hash).filter((h) => h !== null && h !== undefined).map(String);
+      const writes = held.map((r) => r.write_id).filter((w) => w !== null && w !== undefined).map(String);
+      return {
+        path,
+        hash: hashes.length > 0 ? [...hashes].sort()[0] : null,
+        hashes: new Set(hashes).size,
+        unhashed: held.length - hashes.length,
+        writes: new Set(writes).size,
+        write: writes.length > 0 ? [...writes].sort()[0] : null,
+        expected: Math.max(...held.map((r) => Number(r.file_chunks ?? 0))),
+        chunks: new Set(held.map((r) => Number(r.start_line))).size,
+      };
+    });
+  };
+  return { fetch: fetchImpl, sent: platform.sent, files, paths: () => new Set(rows.map((r) => String(r.path))).size };
 }
 
 /** A scripted platform. Anything unscripted - a drop, a create, an append -

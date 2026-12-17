@@ -163,12 +163,14 @@ function filesOf(rows: Row[]): Row[] {
   for (const r of rows) byPath.set(String(r.path), [...(byPath.get(String(r.path)) ?? []), r]);
   return [...byPath].map(([path, held]) => {
     const hashes = held.map((r) => r.file_hash).filter((h) => h !== null && h !== undefined).map(String);
+    const writes = held.map((r) => r.write_id).filter((w) => w !== null && w !== undefined).map(String);
     return {
       path,
       hash: hashes.length > 0 ? [...hashes].sort()[0] : null,
       hashes: new Set(hashes).size,
       unhashed: held.length - hashes.length,
-      writes: new Set(held.map((r) => r.write_id).filter((w) => w !== null && w !== undefined)).size,
+      writes: new Set(writes).size,
+      write: writes.length > 0 ? [...writes].sort()[0] : null,
       expected: Math.max(...held.map((r) => Number(r.file_chunks ?? 0))),
       chunks: new Set(held.map((r) => r.start_line)).size,
     };
@@ -184,7 +186,10 @@ function filesOf(rows: Row[]): Row[] {
  * `PUT` keeps the bytes; a submitted load takes the rows of the last upload
  * into the mirror (all of them for `replace`, added for `append`); and a
  * load's record reports `loadState`. The schema names the platform's
- * embedding `emb`. */
+ * embedding `emb`. `holdNext` stops the next write of an op to the chunks
+ * table until it is released, to interleave two runs; `shortRead` makes the
+ * per-path read leave one path out; `loadDropsFileColumns` makes a load keep
+ * its rows without their per-file columns. */
 export function fakePlatform(tables: string[] = [], failOn?: string, loadState = "succeeded", databaseExists = true, passages = 1) {
   const calls: Call[] = [];
   let failing = failOn;
@@ -198,6 +203,9 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
   let chunkColumns: string[] = [...CHUNK_FIELDS];
   let uploaded = "";
   const loads: Row[] = [];
+  let held: { op: string; arrived: () => void; gate: Promise<void> } | undefined;
+  let short = false;
+  let loadDrops = false;
   const mirror = (r: Row): Row => ({
     path: String(r.path),
     lang: String(r.lang),
@@ -231,6 +239,12 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
     if (typeof body === "string") call.json = JSON.parse(body);
     else if (body instanceof Uint8Array) call.ipc = arrow.tableFromIPC(body);
     calls.push(call);
+    if (held && op === held.op && tableOf(call) === TABLE && !isStateCall(call)) {
+      const hold = held;
+      held = undefined;
+      hold.arrived();
+      await hold.gate;
+    }
     // A failing op fails the chunks table's writes and recounts, not the reads
     // of what the table holds that come before them.
     if (op === failing && !isStateCall(call)) return new Response("the platform declined", { status: 500 });
@@ -300,7 +314,8 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
           const r = JSON.parse(line) as Row;
           // The platform may cut a chunk into passages: a row each, all with
           // the chunk's path and first line.
-          for (let i = 0; i < passages; i++) rows.push(mirror(r));
+          const row = loadDrops ? { ...r, file_hash: null, file_chunks: null, write_id: null } : r;
+          for (let i = 0; i < passages; i++) rows.push(mirror(row));
         }
         return respond({ job: `hydrate/${load.table}`, state: "pending" }, true);
       }
@@ -315,7 +330,7 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
         if (tableOf(call) === BUILD_TABLE) return respond(build);
         const missing = ["file_hash", "file_chunks", "write_id"].find((c) => sql.includes(c) && !chunkColumns.includes(c));
         if (missing) return new Response(JSON.stringify({ error: `Schema error: No field named ${missing}.` }), { status: 400 });
-        if (sql.includes("GROUP BY path")) return respond(filesOf(rows));
+        if (sql.includes("GROUP BY path")) return respond(short ? filesOf(rows).slice(1) : filesOf(rows));
         // COUNT(DISTINCT path || ':' || start_line) counts chunks, COUNT(*) rows.
         const byChunk = sql.includes("COUNT(DISTINCT path ||");
         const counted = byChunk ? [...new Map(rows.map((r) => [`${r.path}:${r.start_line}`, r])).values()] : rows;
@@ -356,6 +371,24 @@ export function fakePlatform(tables: string[] = [], failOn?: string, loadState =
     /** The bytes of the last upload. */
     uploaded: () => uploaded,
     db: () => new HostedDb(TARGET, { fetch: fetchImpl }),
+    /** Stop the next write of `op` to the chunks table, once it has been sent,
+     * until `release`; `reached` settles when it arrives. */
+    holdNext: (op: string) => {
+      let arrived!: () => void;
+      let release!: () => void;
+      const reached = new Promise<void>((r) => (arrived = r));
+      const gate = new Promise<void>((r) => (release = r));
+      held = { op, arrived, gate };
+      return { reached, release };
+    },
+    /** Make the per-path read leave a path out. */
+    shortRead: () => {
+      short = true;
+    },
+    /** Make every load from now on keep its rows without their per-file columns. */
+    loadDropsFileColumns: () => {
+      loadDrops = true;
+    },
     /** Make `op` answer 500 from now on, as `failOn` does; none answers again. */
     failWith: (op?: string) => {
       failing = op;
@@ -1243,5 +1276,76 @@ describe("a build or sync against what the platform table holds", () => {
     expect(synced.action).toBe("synced");
     expect(platformPaths(failing)).toEqual(["a.txt", "deep/z.txt"]);
     expect(rowsOf(failing, "deep/z.txt")[0].file_hash).toBe(readFileState(dir)!.files["deep/z.txt"].hash);
+  });
+
+  it("of two runs that write one path at once, the one that finishes second fails, and the next sync re-applies the path", async () => {
+    writeSmallFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
+    // Run A, a sync here, stops between its delete and its append.
+    const hold = platform.holdNext("append");
+    const a = syncRepo(opts(platform));
+    await hold.reached;
+    // Run B, a build elsewhere, runs whole meanwhile: the path A deleted is not held.
+    const stats = await indexRepo(opts(platform, elsewhere()));
+    expect(stats.hostedError).toBeUndefined();
+    expect(stats.hosted!.diffApplied).toEqual({ files: 1, chunks: 1 });
+    hold.release();
+    await expect(a).rejects.toThrow(/as written/);
+    expect(new Set(rowsOf(platform, "src/small0.txt").map((r) => r.write_id)).size).toBe(2);
+    const synced = (await syncRepo(opts(platform))) as SyncResult;
+    expect(synced.action).toBe("synced");
+    expect(synced.filesAdded + synced.filesChanged).toBe(1);
+    expect(rowsOf(platform, "src/small0.txt")).toHaveLength(1);
+    expect((await syncRepo(opts(platform))).action).toBe("noop");
+  });
+
+  it("a per-path read that answers fewer paths than the table holds stops a sync and a build before either writes", async () => {
+    writeSmallFixture(root);
+    const platform = fakePlatform();
+    await indexRepo(opts(platform));
+    writeFileSync(join(root, "src", "small0.txt"), textFile(0, SMALL_LINES, "changedmarker"));
+    platform.shortRead();
+    const before = platform.calls.length;
+    await expect(syncRepo(opts(platform))).rejects.toThrow(/answered 2 of the 3 paths/);
+    const stats = await indexRepo(opts(platform, elsewhere()));
+    expect(stats.hostedError).toMatch(/answered 2 of the 3 paths/);
+    const writes = ["delete", "append", "drop_table", "create_table", "hydrate", "storage"];
+    expect(platform.calls.slice(before).filter((c) => writes.includes(c.op))).toEqual([]);
+  });
+
+  it("a table whose load cut its chunks into passages syncs a change, and then has nothing to do", async () => {
+    process.env.CX_LOAD_JOB_MIN_CHUNKS = "1"; // every write by one load job, which cuts each chunk in two
+    writeSmallFixture(root);
+    const platform = fakePlatform([], undefined, "succeeded", true, 2);
+    const stats = await indexRepo(opts(platform));
+    expect(stats.hostedError).toBeUndefined();
+    expect(platform.rows()).toHaveLength(6);
+    expect((await syncRepo(opts(platform))).action).toBe("noop");
+    writeFileSync(join(root, "src", "small1.txt"), textFile(1, SMALL_LINES, "changedmarker"));
+    const synced = (await syncRepo(opts(platform))) as SyncResult;
+    expect(synced.action).toBe("synced");
+    expect(synced.filesChanged).toBe(1);
+    expect(rowsOf(platform, "src/small1.txt")).toHaveLength(2);
+    expect((await syncRepo(opts(platform))).action).toBe("noop");
+  });
+
+  it("a load that keeps the rows but not their per-file columns fails the build and every sync that loads, rather than re-applying them each time", async () => {
+    process.env.CX_LOAD_JOB_MIN_CHUNKS = "1";
+    writeSmallFixture(root);
+    const lossy = fakePlatform();
+    lossy.loadDropsFileColumns();
+    const stats = await indexRepo(opts(lossy));
+    expect(stats.hostedError).toMatch(/3 of the 3 paths it wrote are not/);
+    // Left without a build row: no sync writes over the table, and the next build reloads it.
+    expect(lossy.build()).toHaveLength(0);
+
+    const platform = fakePlatform();
+    expect((await indexRepo(opts(platform))).hostedError).toBeUndefined();
+    platform.loadDropsFileColumns();
+    writeFileSync(join(root, "src", "small1.txt"), textFile(1, SMALL_LINES, "changedmarker"));
+    await expect(syncRepo(opts(platform))).rejects.toThrow(/1 of the 1 paths it wrote are not/);
+    await expect(syncRepo(opts(platform))).rejects.toThrow(/1 of the 1 paths it wrote are not/);
   });
 });

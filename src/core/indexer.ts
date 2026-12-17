@@ -52,10 +52,12 @@
 // tree; `cx index --full` (reloadPlatform) reloads instead. A sync diffs the
 // table the same way, so rows another machine left - a sync that stopped
 // partway, two writers that interleaved on one path, a client that wrote no
-// hash - read as not held and are re-applied. BUILD_TABLE keeps the manifest
-// of the build that created the table (its analyzer and vectors): dropped
-// first by a reload and written last, so a table with no build row is one
-// being loaded, or one whose load stopped.
+// hash - read as not held and are re-applied. Each run reads back the paths
+// it wrote (verifyWritten) and fails when the table does not hold them as it
+// wrote them, rather than leaving every later sync to re-apply them.
+// BUILD_TABLE keeps the manifest of the build that created the table (its
+// analyzer and vectors): dropped first by a reload and written last, so a
+// table with no build row is one being loaded, or one whose load stopped.
 
 import {
   appendFileSync,
@@ -728,6 +730,9 @@ async function loadPlatform(
   // vectors, always in append waves that carry them.
   if (chunkCount > 0 && platform && chunkCount >= loadJobMinChunks()) await loadSpill(hosted, spill, writeId);
   else if (chunkCount > 0) await appendSpillHosted(hosted, spill, chunkCount, columns, dim, platform, writeId, meter, onProgress);
+  // Before the build row: a table that does not hold what was just loaded is
+  // left without one, so no sync writes over it and the next build reloads.
+  await verifyWritten(hosted, spillFiles(spill, chunkCount), writeId);
 
   const embedderInfo = platform
     ? { provider: PLATFORM_EMBEDDER_PROVIDER, model: PLATFORM_EMBEDDER_MODEL }
@@ -781,7 +786,7 @@ function newWriteId(): string {
  * chunk into passages, each a row with the chunk's path and first line. */
 const PLATFORM_FILES_SQL =
   `SELECT path, MIN(file_hash) AS hash, COUNT(DISTINCT file_hash) AS hashes, COUNT(*) - COUNT(file_hash) AS unhashed, ` +
-  `COUNT(DISTINCT write_id) AS writes, MAX(file_chunks) AS expected, COUNT(DISTINCT start_line) AS chunks FROM ${TABLE} GROUP BY path`;
+  `COUNT(DISTINCT write_id) AS writes, MIN(write_id) AS write, MAX(file_chunks) AS expected, COUNT(DISTINCT start_line) AS chunks FROM ${TABLE} GROUP BY path`;
 const PLATFORM_PATHS_SQL = `SELECT COUNT(DISTINCT path) AS f FROM ${TABLE}`;
 
 /** A path's rows on the platform: the content hash they carry, and whether
@@ -791,6 +796,8 @@ interface PlatformFile {
   hash: string;
   chunks: number;
   whole: boolean;
+  /** The write its rows carry (the first, when they carry more than one). */
+  write: string;
 }
 
 /** Every path the platform table holds rows for, or `undefined` when the
@@ -820,7 +827,7 @@ async function readPlatformFiles(hosted: HostedDb): Promise<Map<string, Platform
     const chunks = Number(row.chunks ?? 0);
     const whole =
       hash !== "" && Number(row.hashes) === 1 && Number(row.unhashed) === 0 && Number(row.writes) === 1 && chunks === Number(row.expected);
-    files.set(String(row.path), { hash, chunks, whole });
+    files.set(String(row.path), { hash, chunks, whole, write: row.write === null || row.write === undefined ? "" : String(row.write) });
   }
   return files;
 }
@@ -828,6 +835,38 @@ async function readPlatformFiles(hosted: HostedDb): Promise<Map<string, Platform
 /** Whether `file`'s rows are those of a file with `hash` and `chunks` chunks. */
 const holds = (file: PlatformFile | undefined, hash: string, chunks?: number): boolean =>
   file !== undefined && file.whole && file.hash === hash && (chunks === undefined || file.chunks === chunks);
+
+/** The files a spill holds chunks of: each path's content hash and chunk count. */
+function spillFiles(spill: Spill, chunkCount: number): Map<string, { hash: string; chunks: number }> {
+  const files = new Map<string, { hash: string; chunks: number }>();
+  if (chunkCount === 0) return files;
+  for (const wave of spillWaves(spill, chunkCount)) {
+    for (const c of wave.rows as SpilledChunk[]) files.set(c.path, { hash: c.fileHash, chunks: c.fileChunks });
+  }
+  return files;
+}
+
+/** Read the table back after a run wrote `written` to it, and throw unless it
+ * holds every one of those paths whole, as this run wrote it: the run's hash,
+ * every chunk, and the run's write alone. A path that reads otherwise right
+ * after its write would read as not held by every later sync too, and each
+ * would re-apply it and report success; this stops the first run instead. */
+async function verifyWritten(hosted: HostedDb, written: Map<string, { hash: string; chunks: number }>, writeId: string): Promise<void> {
+  if (written.size === 0) return;
+  const held = await readPlatformFiles(hosted);
+  if (!held) throw new Error(`the platform's ${TABLE} table has no per-file columns after this run wrote to it`);
+  const off: string[] = [];
+  for (const [path, file] of written) {
+    const read = held.get(path);
+    if (!holds(read, file.hash, file.chunks) || read?.write !== writeId) off.push(path);
+  }
+  if (off.length > 0) {
+    throw new Error(
+      `read back after this run wrote them, ${off.length} of the ${written.size} paths it wrote are not in the platform's ${TABLE} table as written ` +
+        `(another file hash, no file hash, fewer chunks, or another run's rows beside them): ${off.slice(0, 5).join(", ")}${off.length > 5 ? ", ..." : ""}`,
+    );
+  }
+}
 
 /** The build row: the manifest of the build that created the chunks table,
  * or `undefined` when there is not exactly one this version reads. */
@@ -891,10 +930,7 @@ async function applyTreeDiff(
 ): Promise<{ files: number; chunks: number }> {
   // The tree's files that carry chunks, by the spill: one path per content,
   // as the build chunked it.
-  const tree = new Map<string, { hash: string; chunks: number }>();
-  for (const wave of spillWaves(scanned.spill, scanned.chunkCount)) {
-    for (const c of wave.rows as SpilledChunk[]) tree.set(c.path, { hash: c.fileHash, chunks: c.fileChunks });
-  }
+  const tree = spillFiles(scanned.spill, scanned.chunkCount);
   const fresh = new Set<string>();
   for (const [path, file] of tree) if (!holds(held.get(path), file.hash, file.chunks)) fresh.add(path);
   const touched = [...fresh, ...[...held.keys()].filter((path) => !tree.has(path))];
@@ -920,6 +956,7 @@ async function applyTreeDiff(
     const applied = await applyPlatformDiff(hosted, stalePredicates(touched), subset, chunks, platform ? { platform: true } : {}, writeId, onProgress);
     meter.appendCalls += applied.appendCalls;
     if (applied.writeTokens !== undefined) meter.writeTokens = (meter.writeTokens ?? 0) + applied.writeTokens;
+    await verifyWritten(hosted, new Map([...tree].filter(([path]) => fresh.has(path))), writeId);
   } finally {
     subset.release();
   }
@@ -1623,6 +1660,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
     onPhase?.("commit-text");
     const touched = [...effective.added, ...effective.changed, ...effective.deleted];
     const predicates = stalePredicates(touched);
+    const writeId = newWriteId();
     const platformApply = hosted
       ? applyPlatformDiff(
           hosted,
@@ -1630,7 +1668,7 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
           spill,
           chunksAdded,
           platformManifest?.embedder?.provider === PLATFORM_EMBEDDER_PROVIDER ? { platform: true } : { dim: platformClientVectors ? dim : undefined },
-          newWriteId(),
+          writeId,
           opts.onProgress,
         )
       : undefined;
@@ -1654,8 +1692,10 @@ export async function syncRepo(opts: IndexOptions): Promise<SyncOutcome> {
       hostedStats = platformApply ? await platformApply : undefined;
       // The platform's recount belongs before the commit below: a recount that
       // fails leaves the sync unrecorded and re-applied, never a table that is
-      // current with a manifest that is not.
+      // current with a manifest that is not. So does reading back what was
+      // written: a table that does not hold it fails this sync.
       if (hosted && platformManifest) {
+        await verifyWritten(hosted, spillFiles(spill, chunksAdded), writeId);
         platformCounts = await Promise.all([hosted.querySql(PLATFORM_COUNTS_SQL), hosted.querySql(PLATFORM_LANGUAGES_SQL)]);
       }
     } catch (err) {

@@ -42,6 +42,24 @@ available as the network is. A sync is not done until both sides have the
 diff, and a platform failure is reported and retried by the next sync rather
 than papered over.
 
+### One platform database follows one tree
+
+The platform table says what it holds: every row carries its file's content
+hash, how many chunks the file has, and the run that wrote it. A build or
+sync reads that back and brings the table to the tree it is run in, and
+reads back what it wrote, failing the run if the table does not hold it as
+written. Two checkouts on different commits that share one database
+therefore undo each other: every sync, even with no file changed, re-applies
+the files where the two trees differ, embedding them again, and search
+answers for whichever tree synced last. Give each checkout that sits on its
+own branch (a laptop beside CI, say) its own database. Every sync also reads
+the table's per-path state with one query over the whole table, the no-op
+sync of watch mode included.
+
+A platform table without the per-file columns, or without the row that
+records the build that created it, is reloaded whole (and re-embedded) by
+the next `cx index`, once.
+
 ### Very large or hostile directories
 
 Indexing scales roughly linearly with the tree. Pathological files (parser
