@@ -1,6 +1,6 @@
 {
   "name": "supergrep",
-  "description": "SuperGrep: your code and your data through one MCP - find, search, sql and read over any directory, and over every table in your Infino account; hydrate loads a dataset from a bucket, this machine or a remote one.",
+  "description": "SuperGrep: your code and your data through one MCP - find, search, sql and read over any directory, and over every table in your Infino account; hydrate loads a dataset from a bucket, this machine or a remote one. Plus /superpr, a pre-PR review that runs the branch through SuperGrep's reviewer and, when it is clean, opens the PR with a signed verdict the SuperGrep App honours in place of a cloud review.",
   "version": "0.6.0",
   "author": { "name": "Infino AI" },
   "homepage": "https://github.com/infino-ai/supergrep"
