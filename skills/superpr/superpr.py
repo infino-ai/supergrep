@@ -9,7 +9,10 @@ only drives the steps and shows the result; it cannot report a verdict the relay
 
 Run from a repository SuperGrep is installed on, with `gh` signed in and SUPERGREP_RELAY_URL set:
 
-    python3 supergrep.py [--base <ref>] [--repo owner/name] [--relay <url>] [--open]
+    python3 superpr.py [--base <ref>] [--repo owner/name] [--relay <url>] [--review-only]
+
+A clean review pushes the branch and opens the pull request; a blocking review stops with the
+findings and opens nothing. --review-only stops at the seal either way, opening nothing.
 
 See SKILL.md for the flow and its limits (single pass, diff-scoped; approval is severity-derived).
 """
@@ -173,11 +176,12 @@ def _findings_of(answer: dict) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="supergrep", description=__doc__)
+    parser = argparse.ArgumentParser(prog="superpr", description=__doc__)
     parser.add_argument("--base", default="", help="base branch (default: the repo's default branch)")
     parser.add_argument("--repo", default="", help="owner/name (default: from the origin remote)")
     parser.add_argument("--relay", default="", help="relay URL (default: $SUPERGREP_RELAY_URL)")
-    parser.add_argument("--open", action="store_true", help="push and open the PR after a clean seal")
+    parser.add_argument("--review-only", action="store_true",
+                        help="stop at the seal; do not push or open the PR")
     args = parser.parse_args()
 
     relay = (args.relay or os.environ.get("SUPERGREP_RELAY_URL") or DEFAULT_RELAY).rstrip("/")
@@ -219,16 +223,20 @@ def main() -> None:
     print(f"\nsupergrep: sealed for {head[:12]} — {verdict} "
           f"(reviewer {sealed.get('reviewer_model', '?')}).")
 
-    # 5. Open the PR (the only outward step), if asked.
-    if args.open:
+    # 5. Open the PR (the only outward step). By default a clean review goes straight to the PR; a
+    # blocking review opens nothing, so the findings are fixed first; --review-only never opens.
+    if args.review_only:
+        print("\nsupergrep: review only -- not opened. Push and open the PR against "
+              f"`{base_ref}` (e.g. `gh pr create --base {base_ref} --fill`); the App honours the "
+              "seal as long as the head and base are unchanged.")
+    elif sealed.get("approved"):
         sh("git", "push", "-q", "-u", "origin", branch)
         url = sh("gh", "pr", "create", "--base", base_ref, "--head", branch, "--fill")
         print(f"supergrep: opened {url}\nThe App will honour the seal at this head and skip the "
-              f"cloud review.")
+              "cloud review.")
     else:
-        print("\nsupergrep: not opened. Push and open the PR against "
-              f"`{base_ref}` (e.g. `gh pr create --base {base_ref} --fill`); the App honours the "
-              "seal as long as the head and base are unchanged.")
+        print(f"\nsupergrep: {sealed.get('blocking', 0)} blocking finding(s) -- not opened. Fix them "
+              "and run again; the seal only skips the cloud review when the review is clean.")
 
 
 def _print_findings(findings: list) -> None:

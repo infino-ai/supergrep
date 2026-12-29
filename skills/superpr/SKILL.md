@@ -1,9 +1,9 @@
 ---
-name: supergrep
-description: Review the current branch with SuperGrep's reviewer before opening the pull request, then open the PR carrying a signed verdict the SuperGrep App trusts in place of a cloud review. Use when about to open a PR on a repo SuperGrep is installed on and you want the review now, on your machine, without waiting for (or paying for) the cloud run.
+name: superpr
+description: Review the current branch with SuperGrep's reviewer and, when it is clean, open the pull request carrying a signed verdict the SuperGrep App trusts in place of a cloud review. Use when about to open a PR on a repo SuperGrep is installed on and you want the review now, on your machine, without waiting for (or paying for) the cloud run.
 ---
 
-# /supergrep — review before the pull request
+# /superpr — review, then open the pull request
 
 Run SuperGrep's reviewer on your branch **before** the PR exists, on your own machine, and open the
 PR with a verdict the App has already witnessed and signed — so when the PR opens the App posts that
@@ -35,15 +35,22 @@ commits they propose. The verdict is trustworthy because the relay, not this scr
 
 ## What to run
 
-Type `/supergrep` in Claude Code, or run the bundled script directly:
+Type `/superpr` in Claude Code, or run the bundled script directly:
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/skills/supergrep/supergrep.py"
+python3 "${CLAUDE_PLUGIN_ROOT}/skills/superpr/superpr.py"
 ```
 
+By default a **clean** review pushes the branch and opens the PR; a **blocking** review stops with the
+findings and opens nothing. Pass `--review-only` to stop at the seal and open nothing either way.
+
+Because the default pushes and opens a pull request, an agent running this on someone's behalf should
+confirm with them before it runs, unless they have already asked for the PR to be opened; run it with
+`--review-only` when they only want the review.
+
 Options (all optional): `--base <ref>` (base branch, default the repo's default branch),
-`--repo owner/name` (default from the `origin` remote), `--open` to open the PR automatically after a
-clean seal, `--relay <url>` (overrides `SUPERGREP_RELAY_URL`).
+`--repo owner/name` (default from the `origin` remote), `--review-only` (stop at the seal; push and
+open nothing), `--relay <url>` (overrides `SUPERGREP_RELAY_URL`).
 
 ## The flow it runs
 
@@ -58,12 +65,13 @@ clean seal, `--relay <url>` (overrides `SUPERGREP_RELAY_URL`).
 4. **Seal** — `POST {relay}/seal` with the merge-base commit. The relay signs the witnessed verdict,
    bound to `{base, head}`, and keeps it. It prints the findings and whether the review is approved
    (a finding of `high` or `critical` severity blocks approval).
-5. **Open the PR** — with `--open` (or do it yourself): `git push` then `gh pr create` against the
-   base branch. When the App greets the PR it finds the seal for that head, confirms the base still
-   matches, posts the verdict, and skips the cloud run.
+5. **Open the PR** — when the review is clean (and `--review-only` was not passed): `git push` then
+   `gh pr create` against the base branch. When the App greets the PR it finds the seal for that head,
+   confirms the base still matches, posts the verdict, and skips the cloud run. A blocking review opens
+   nothing — fix the findings and run again.
 
-Nothing here pushes or posts on its own; opening the PR is the only outward step and it waits for
-`--open` or for you.
+Opening the PR is the only outward step: a clean review takes it, a blocking review never does, and
+`--review-only` skips it so you push and open yourself.
 
 ## Honest limits (read before relying on it)
 
