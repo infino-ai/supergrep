@@ -191,8 +191,8 @@ def main() -> None:
     token = sh("gh", "auth", "token")
     repo = args.repo or sh("gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner")
     sh("git", "fetch", "-q", "origin", check=False)
-    base_ref = args.base or sh("git", "rev-parse", "--abbrev-ref", "origin/HEAD",
-                               check=False).removeprefix("origin/") or "main"
+    base_ref = args.base or sh("git", "rev-parse", "--abbrev-ref", "--verify", "--quiet",
+                               "origin/HEAD", check=False).removeprefix("origin/") or "main"
     origin_base = f"origin/{base_ref}"
     head = sh("git", "rev-parse", "HEAD")
     branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD")
