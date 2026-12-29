@@ -163,16 +163,18 @@ def review(relay: str, upstream: str, model: str, effort: str, credential: str, 
     return _findings_of(answer)
 
 
-def _findings_of(answer: dict) -> dict:
-    """The final_answer's arguments from a Responses answer, read the way the relay reads them."""
+def _findings_of(answer: dict):
+    """The final_answer's arguments from a Responses answer, read the way the relay reads them.
+    Returns the parsed dict, or None when the reviewer emitted no usable final_answer (truncated or
+    malformed) so the caller can distinguish 'no verdict' from a genuinely empty, clean verdict."""
     for item in answer.get("output") or []:
         if isinstance(item, dict) and item.get("type") == "function_call" \
                 and item.get("name") == "final_answer":
             try:
                 return json.loads(item.get("arguments") or "{}")
             except ValueError:
-                return {}
-    return {}
+                return None
+    return None
 
 
 def main() -> None:
@@ -212,8 +214,17 @@ def main() -> None:
     print("supergrep: reviewing through the relay...")
     answer = review(relay, rev.get("upstream", ""), rev.get("model", ""), rev.get("effort", ""),
                     model_cred, collect_change(base))
-    findings = answer.get("findings") or []
-    _print_findings(findings)
+    if answer is None:
+        # 200 but no usable final_answer: the reviewer produced no verdict for us to show. The seal
+        # below still decides -- the relay witnesses the model independently, so this cannot make a
+        # blocking review look clean -- but say so rather than printing a misleading "no findings."
+        print("supergrep: the reviewer returned no verdict (the model's answer was truncated or "
+              "malformed). The relay-witnessed seal below is what decides; a clean seal is not "
+              "implied by this.")
+        findings = []
+    else:
+        findings = answer.get("findings") or []
+        _print_findings(findings)
 
     # 4. Seal the witnessed verdict, bound to {base, head}.
     status, sealed = post(f"{relay}/seal", {"base": base}, seal_cred)
