@@ -10,6 +10,8 @@
 
 **Retrieval + inference offload for AI coding agents.** Help your agents find answers faster and at lower cost, while keeping the same answer quality. 
 
+**And an independent reviewer for your pull requests.** SuperGrep's GitHub App reviews every PR, and `/superpr` runs that review on your own machine before the PR opens, so the pull request opens carrying a signed approval. [Jump to it.](#review-your-pull-request-before-you-open-it)
+
 Supergrep uses Infino for retrieval, which tightly integrates small language models with indexes for scalable agent retrieval on object storage. 
 
 ![SuperGrep: find and plain sql on your machine, search and semantic sql in the Infino cloud, one index in both places](docs/subagent/architecture.svg)
@@ -31,7 +33,8 @@ SuperGrep offers agents three tools over an Infino index, kept in two places. `f
 
 ## What people use it for
 
-- **Code review.** The reviewer's question is "what else calls this, and what breaks if it changes". `find` answers with every caller and the counts in one call, so the review is about the change rather than about finding it.
+- **Review before the PR.** `/superpr` reviews your branch with SuperGrep's reviewer and opens the pull request carrying a signed approval, so the review runs on your machine before the PR exists. [More.](#review-your-pull-request-before-you-open-it)
+- **Understanding a change.** The reviewer's question is "what else calls this, and what breaks if it changes". `find` answers with every caller and the counts in one call, so the review is about the change rather than about finding it.
 - **Several codebases at once.** Every local tool takes a repository path, so one session roams across every repo it touches - the service, the client, the shared library - without a checkout per question.
 - **Code, logs and issues together.** Index the logs, the test output and the issue export beside the source, and "why did this integration test start failing?" is one question over all of them.
 
@@ -154,6 +157,18 @@ hermes config set mcp_servers.supergrep.connect_timeout 120
 ```
 
 `hermes supergrep status` says whether Node, the client and each repository are in place, and `hermes supergrep index` indexes them now: a first build where there is no index, a sync where there is. The session-start sync runs with the same `env` block as the server, so file settings there (`CX_INCLUDE`, `CX_NO_IGNORE`, ...) hold for both. The block takes `SUPERGREP_NODE` for a Node other than the one on Hermes's path (without it, the first `node` on `PATH`, else Hermes's own under `~/.hermes/tools`), `SUPERGREP_AUTO_INDEX=off` to leave syncing to the first query, and `SUPERGREP_MCP_SERVER` when the entry is named something other than `supergrep` (environment only, since it names the block). `search` needs the account from the [install](#install) above, stored once per machine, as with any other client. With the account stored, each sync also loads the repository's changes into its own database on the platform, so every named repository with an index uploads at each session start; `SUPERGREP_AUTO_INDEX=off` leaves that to the first query on each.
+
+## Review your pull request before you open it
+
+SuperGrep also reviews pull requests on GitHub. The plugin ships `/superpr`, which runs that review on your branch before the PR exists, on your own machine, so the pull request opens carrying a verdict SuperGrep has signed.
+
+Finish your branch, then run `/superpr` in Claude Code. It reviews the diff through SuperGrep's reviewer, signs the verdict, pushes the branch, and opens the PR. When the review is clean and the repository has the SuperGrep GitHub App installed, the App honours that signed verdict when the PR opens: a formal GitHub approval, bound to the pull request's exact base and head commits, and no cloud review runs. A blocking review opens no PR - fix the findings and run it again. `--review-only` stops at the review and opens nothing.
+
+- **No cloud review for a change already reviewed.** The approval is on the PR when it opens, and no review machine runs for a change reviewed at the exact commits it proposes.
+- **The verdict is SuperGrep's, not the author's.** It comes from SuperGrep's reviewer, independent of whatever wrote the code. Any push or rebase after the review voids it, and a normal review runs.
+- **The full cloud review stays available.** Comment `/review` or `/autofix` on the pull request to run it, even after a pre-approval.
+
+Two things need to be in place: the [plugin](#install) on your machine, and the [SuperGrep GitHub App](https://github.com/apps/supergrep) on the repository - the App reviews pull requests and posts the approval. Installing it is one click and starts a free trial, or you bring your own Infino key. You also need write access to the repository. [The `/superpr` skill](skills/superpr/SKILL.md) has the full flow and its honest limits.
 
 ## Indexing it yourself
 
